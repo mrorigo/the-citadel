@@ -28,11 +28,15 @@ export const createSubmitWorkTool = (
     return tool({
         description: "Submit the completed work for verification",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+
             let { summary, output, acceptance_test_result: _acceptance_test_result } =
                 args;
-            const pearlId = toolContext.pearlId;
+            const pearlId = toolContext?.pearlId;
             if (!pearlId) throw new Error("No pearlId found in context");
 
             // Auto-Extraction: Recover summary if nested in output (common agent error)
@@ -73,7 +77,7 @@ export const createSubmitWorkTool = (
             const ticket = getQueue().getActiveTicket(pearlId);
             if (!ticket) {
                 try {
-                    const pearl = await (pearls || getPearls()).get(pearlId);
+                    const pearl = await activePearls.get(pearlId);
                     if (pearl.status === "verify" || pearl.status === "done") {
                         logger.info(
                             `[Worker] Idempotency: Work for ${pearlId} already submitted. Returning success.`,
@@ -90,7 +94,7 @@ export const createSubmitWorkTool = (
                         logger.warn(
                             `[Worker] Recovery: Pearl ${pearlId} stuck in '${pearl.status}' despite completed ticket. Forcing transition to 'verify'.`,
                         );
-                        await (pearls || getPearls()).update(pearlId, { status: "verify" });
+                        await activePearls.update(pearlId, { status: "verify" });
                         const recoveredSummary =
                             (savedOutput as Record<string, unknown>)?.summary ||
                             "Recovered summary";
@@ -115,7 +119,7 @@ export const createSubmitWorkTool = (
                 hasOutput: !!output,
             });
 
-            await getPearls().update(pearlId, {
+            await activePearls.update(pearlId, {
                 status: "verify",
                 output: output || { summary },
             });
@@ -148,9 +152,12 @@ export const createReportProgressTool = (_context: AgentContext, pearls?: Pearls
     return tool({
         description: "Report progress on the current task without submitting it",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
-            const pearlId = toolContext.pearlId;
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+            const pearlId = toolContext?.pearlId;
             if (!pearlId)
                 return {
                     success: false,
@@ -159,8 +166,8 @@ export const createReportProgressTool = (_context: AgentContext, pearls?: Pearls
 
             const msg = args.message || args.reasoning || "Working on it...";
             logger.info(`[Worker] Progress on ${pearlId}: ${msg}`);
-            await (pearls || getPearls()).update(pearlId, { status: "in_progress" });
-            await (pearls || getPearls()).addComment(pearlId, msg);
+            await activePearls.update(pearlId, { status: "in_progress" });
+            await activePearls.addComment(pearlId, msg);
 
             return { success: true, message: msg };
         },
@@ -202,8 +209,12 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
     return tool({
         description: "Delegate a subtask to another worker (creating a child pearl)",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+
             const {
                 title,
                 priority,
@@ -211,7 +222,7 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
                 description,
                 parentPearlId: argParentPearlId,
             } = args;
-            const parentPearlId = argParentPearlId || toolContext.pearlId;
+            const parentPearlId = argParentPearlId || toolContext?.pearlId;
 
             if (!parentPearlId) {
                 return {
@@ -223,7 +234,7 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
 
             try {
                 // Fix: Call create(title, options) correctly
-                const pearl = await (pearls || getPearls()).create(title, {
+                const pearl = await activePearls.create(title, {
                     description: description,
                     labels: [...(tags || []), "delegated"],
                     priority:
@@ -241,7 +252,7 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
                 const metadata: Record<string, unknown> = {};
                 if (args.role) {
                     metadata.role = args.role;
-                    await (pearls || getPearls()).runCommand([
+                    await activePearls.runCommand([
                         "meta",
                         "set",
                         pearl.id,
@@ -254,7 +265,7 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
 
                 try {
                     // Establish parent-child dependency (parent depends on child)
-                    await (pearls || getPearls()).addDependency(parentPearlId, pearl.id);
+                    await activePearls.addDependency(parentPearlId, pearl.id);
 
                     // Enqueue the child task
                     getQueue().enqueue(pearl.id, 2, "worker");
@@ -275,7 +286,7 @@ export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsCl
                     );
                     // Rollback: try to cancel/delete the orphan pearl
                     try {
-                        await (pearls || getPearls()).runCommand(["delete", pearl.id, "--yes"]);
+                        await activePearls.runCommand(["delete", pearl.id, "--yes"]);
                     } catch (delErr) {
                         logger.error(`[Worker] Failed to rollback orphan pearl ${pearl.id}`, delErr);
                     }

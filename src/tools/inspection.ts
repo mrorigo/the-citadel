@@ -15,8 +15,9 @@ export const createInspectResultTool = (_context: AgentContext, _pearls?: Pearls
 	return tool({
 		description:
 			"Invokes a non-autonomous sub-agent to reason over a large tool result. Use this for text extraction, summarization, or analysis of offloaded content. The sub-agent has no tools, no autonomy, and cannot perform further tool calls.",
-		// biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-		execute: async ({ resultId, query }, toolContext: any) => {
+		// biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+		execute: async ({ resultId, query }, arg2: any, arg3?: any) => {
+			const toolContext = arg3 || arg2;
 			const targetPearlId = toolContext?.pearlId || "default";
 			const memory = getToolResultMemory();
 			let content = await memory.get(targetPearlId, resultId);

@@ -14,10 +14,14 @@ export const createApproveWorkTool = (_context: AgentContext, pearls?: PearlsCli
     return tool({
         description: "Approve the submitted work, marking the task as Done",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+
             const { acceptance_test, feedback } = args;
-            const pearlId = toolContext.pearlId;
+            const pearlId = toolContext?.pearlId;
             if (!pearlId)
                 throw new Error("No pearlId found in context");
 
@@ -27,7 +31,7 @@ export const createApproveWorkTool = (_context: AgentContext, pearls?: PearlsCli
             const finalTest = feedback
                 ? `${testStr}\nFeedback: ${feedback}`
                 : testStr;
-            await (pearls || getPearls()).update(pearlId, {
+            await activePearls.update(pearlId, {
                 status: "done",
                 acceptance_test: finalTest,
             });
@@ -52,19 +56,22 @@ export const createRejectWorkTool = (_context: AgentContext, pearls?: import("..
     return tool({
         description: "Reject the work and send it back to the Worker",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+
             const { reason: _reason, feedback: _feedback } = args;
-            const pearlId = toolContext.pearlId;
+            const pearlId = toolContext?.pearlId;
             if (!pearlId)
                 throw new Error("No pearlId found in context");
 
-            const pearlsClient = pearls || getPearls();
-            const pearl = await pearlsClient.get(pearlId);
+            const pearl = await activePearls.get(pearlId);
             const labels = new Set(pearl.labels || []);
             labels.add("rejected");
 
-            await (pearls || getPearls()).update(pearlId, {
+            await activePearls.update(pearlId, {
                 status: "open",
                 labels: Array.from(labels),
             });
@@ -88,19 +95,22 @@ export const createFailWorkTool = (_context: AgentContext, pearls?: import("../c
     return tool({
         description: "Mark the task as completely Failed (irrecoverable)",
         inputSchema: parameters,
-        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK
-        execute: async (args: z.infer<typeof parameters>, toolContext: any) => {
+        // biome-ignore lint/suspicious/noExplicitAny: context provided by AI SDK gracefully handles 2 or 3 args
+        execute: async (args: z.infer<typeof parameters>, arg2: any, arg3?: any) => {
+            const toolContext = arg3 || arg2;
+            const overridePearls = arg3 ? arg2 : pearls;
+            const activePearls = overridePearls || getPearls();
+
             const { reason: _reason } = args;
-            const pearlId = toolContext.pearlId;
+            const pearlId = toolContext?.pearlId;
             if (!pearlId)
                 throw new Error("No pearlId found in context");
 
-            const pearlsClient = pearls || getPearls();
-            const pearl = await pearlsClient.get(pearlId);
+            const pearl = await activePearls.get(pearlId);
             const labels = new Set(pearl.labels || []);
             labels.add("failed");
 
-            await (pearls || getPearls()).update(pearlId, {
+            await activePearls.update(pearlId, {
                 status: "done",
                 labels: Array.from(labels),
             });
