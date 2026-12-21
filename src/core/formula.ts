@@ -37,6 +37,7 @@ export const FormulaStepSchema = z.object({
 export const FormulaSchema = z.object({
 	formula: z.string(),
 	description: z.string(),
+	isolation: z.enum(["worktree", "none"]).optional(),
 	vars: z.record(z.string(), FormulaVariableSchema).optional(),
 	prompts: z.record(z.string(), z.string()).optional(), // Add this: { worker: "...", router: "..." }
 	mcp_resources: z.record(z.string(), z.array(z.string())).optional(),

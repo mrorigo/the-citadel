@@ -1,0 +1,228 @@
+import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { logger } from "../core/logger";
+
+export interface WorktreeRecord {
+	molecule_id: string;
+	branch: string;
+	path: string;
+	port: number;
+	status: "active" | "cleaned";
+	created_at: number;
+	updated_at: number;
+}
+
+export interface ProvisionOptions {
+	baseRef?: string;
+	setupCommand?: string;
+}
+
+export interface WorktreeManagerOptions {
+	repoRoot?: string;
+	worktreesRoot?: string;
+	dbPath?: string;
+	basePort?: number;
+}
+
+export class WorktreeManager {
+	private repoRoot: string;
+	private worktreesRoot: string;
+	private db: Database;
+	private basePort: number;
+
+	constructor(options: WorktreeManagerOptions = {}) {
+		this.repoRoot = resolve(options.repoRoot || process.cwd());
+		this.worktreesRoot = resolve(
+			options.worktreesRoot || join(dirname(this.repoRoot), ".sisyphus-worktrees"),
+		);
+		const dbPath = options.dbPath || join(this.repoRoot, ".citadel", "worktrees.sqlite");
+		mkdirSync(dirname(dbPath), { recursive: true });
+		this.db = new Database(dbPath);
+		this.basePort = options.basePort ?? 4200;
+		this.init();
+	}
+
+	private init(): void {
+		this.db.run(`
+			CREATE TABLE IF NOT EXISTS worktrees (
+				molecule_id TEXT PRIMARY KEY,
+				branch TEXT NOT NULL,
+				path TEXT NOT NULL,
+				port INTEGER NOT NULL,
+				status TEXT NOT NULL DEFAULT 'active',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL
+			)
+		`);
+	}
+
+	private allocatePort(): number {
+		const rows = this.db
+			.query(`SELECT port FROM worktrees WHERE status = 'active'`)
+			.all() as Array<{ port: number }>;
+		const used = new Set(rows.map((r) => r.port));
+		let port = this.basePort;
+		while (used.has(port)) {
+			port++;
+		}
+		return port;
+	}
+
+	private sanitizeSlug(slug: string): string {
+		return (
+			slug
+				.toLowerCase()
+				.replace(/[^a-z0-9-]+/g, "-")
+				.replace(/^-+|-+$/g, "")
+				.slice(0, 40) || "task"
+		);
+	}
+
+	public get(moleculeId: string): WorktreeRecord | null {
+		return this.db
+			.query(`SELECT * FROM worktrees WHERE molecule_id = ?`)
+			.get(moleculeId) as WorktreeRecord | null;
+	}
+
+	public list(status?: "active" | "cleaned"): WorktreeRecord[] {
+		if (status) {
+			return this.db
+				.query(`SELECT * FROM worktrees WHERE status = ? ORDER BY created_at DESC`)
+				.all(status) as WorktreeRecord[];
+		}
+		return this.db
+			.query(`SELECT * FROM worktrees ORDER BY created_at DESC`)
+			.all() as WorktreeRecord[];
+	}
+
+	public provision(
+		moleculeId: string,
+		slug: string,
+		options: ProvisionOptions = {},
+	): WorktreeRecord {
+		const existing = this.get(moleculeId);
+		if (existing && existing.status === "active" && existsSync(existing.path)) {
+			return existing;
+		}
+
+		mkdirSync(this.worktreesRoot, { recursive: true });
+
+		const repoName = this.sanitizeSlug(basename(this.repoRoot));
+		const safeSlug = this.sanitizeSlug(slug);
+		const shortId = this.sanitizeSlug(moleculeId).slice(-8);
+		const dirName = `${repoName}-${safeSlug}-${shortId}`;
+		const worktreePath = join(this.worktreesRoot, dirName);
+		const branch = `sisyphus/${safeSlug}-${shortId}`;
+		const baseRef = options.baseRef || "HEAD";
+		const port = this.allocatePort();
+
+		logger.info(`[WorktreeManager] Provisioning worktree ${worktreePath} on branch ${branch}`);
+
+		// Check if branch already exists
+		const branchExists =
+			spawnSync("git", ["show-ref", "--verify", "--quiet", `refs/heads/${branch}`], {
+				cwd: this.repoRoot,
+			}).status === 0;
+
+		const gitArgs = branchExists
+			? ["worktree", "add", worktreePath, branch]
+			: ["worktree", "add", "-b", branch, worktreePath, baseRef];
+
+		const res = spawnSync("git", gitArgs, {
+			cwd: this.repoRoot,
+			encoding: "utf-8",
+		});
+
+		if (res.status !== 0) {
+			throw new Error(
+				`Failed to provision git worktree at ${worktreePath}: ${res.stderr || res.stdout}`,
+			);
+		}
+
+		// Write per-worktree environment metadata
+		writeFileSync(
+			join(worktreePath, ".env.worktree"),
+			`PORT=${port}\nSISYPHUS_MOLECULE_ID=${moleculeId}\nSISYPHUS_BRANCH=${branch}\n`,
+			"utf-8",
+		);
+
+		if (options.setupCommand) {
+			const setupRes = spawnSync(options.setupCommand, {
+				cwd: worktreePath,
+				shell: true,
+				encoding: "utf-8",
+			});
+			if (setupRes.status !== 0) {
+				logger.warn(
+					`[WorktreeManager] setupCommand failed in ${worktreePath}: ${setupRes.stderr}`,
+				);
+			}
+		}
+
+		const now = Date.now();
+		this.db.run(
+			`
+			INSERT OR REPLACE INTO worktrees (molecule_id, branch, path, port, status, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 'active', ?, ?)
+		`,
+			[moleculeId, branch, worktreePath, port, now, now],
+		);
+
+		return this.get(moleculeId)!;
+	}
+
+	public cleanup(moleculeId: string): boolean {
+		const record = this.get(moleculeId);
+		if (!record) return false;
+
+		if (existsSync(record.path)) {
+			const res = spawnSync("git", ["worktree", "remove", "--force", record.path], {
+				cwd: this.repoRoot,
+				encoding: "utf-8",
+			});
+			if (res.status !== 0) {
+				logger.warn(
+					`[WorktreeManager] git worktree remove warning for ${record.path}: ${res.stderr}`,
+				);
+			}
+		}
+
+		spawnSync("git", ["worktree", "prune"], { cwd: this.repoRoot });
+
+		this.db.run(
+			`UPDATE worktrees SET status = 'cleaned', updated_at = ? WHERE molecule_id = ?`,
+			[Date.now(), moleculeId],
+		);
+		logger.info(`[WorktreeManager] Cleaned up worktree for ${moleculeId} (${record.path})`);
+		return true;
+	}
+
+	public gc(options: { dryRun?: boolean } = {}): { pruned: string[] } {
+		const active = this.list("active");
+		const pruned: string[] = [];
+
+		for (const rec of active) {
+			if (!existsSync(rec.path)) {
+				pruned.push(rec.molecule_id);
+				if (!options.dryRun) {
+					this.db.run(
+						`UPDATE worktrees SET status = 'cleaned', updated_at = ? WHERE molecule_id = ?`,
+						[Date.now(), rec.molecule_id],
+					);
+				}
+			}
+		}
+
+		if (!options.dryRun) {
+			spawnSync("git", ["worktree", "prune"], { cwd: this.repoRoot });
+		}
+
+		return { pruned };
+	}
+
+	public close(): void {
+		this.db.close();
+	}
+}

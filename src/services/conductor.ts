@@ -1,17 +1,18 @@
 import { EventEmitter } from "node:events";
 import { EvaluatorAgent } from "../agents/evaluator";
-import { WorkerAgent } from "../agents/worker";
 import { getConfig } from "../config";
 import type { CitadelConfig } from "../config/schema";
-import { type AgentContext, CoreAgent, AgentStepLimitReachedError } from "../core/agent";
-import { type AgentRole } from "../config/schema";
+import { AgentStepLimitReachedError } from "../core/agent";
+import { getFormulaRegistry } from "../core/formula";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
 import { WorkerPool } from "../core/pool";
 import { getQueue, type WorkQueue } from "../core/queue";
+import { RuntimeRegistry, type RuntimeMcpServerConfig } from "../runtimes";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
+import type { WorktreeManager } from "./worktree-manager";
 
 export type ConductorEventType =
 	| "conductor:status"
@@ -44,17 +45,23 @@ export class Conductor extends EventEmitter {
 
 	private pearls: PearlsClient;
 	private queue: WorkQueue;
+	private runtimes: RuntimeRegistry;
+	private worktrees?: WorktreeManager;
 
 	constructor(
 		pearls?: PearlsClient,
 		queue?: WorkQueue,
 		config?: CitadelConfig,
 		PoolClass: typeof WorkerPool = WorkerPool,
+		runtimes?: RuntimeRegistry,
+		worktrees?: WorktreeManager,
 	) {
 		super();
 		this.pearls = pearls || getPearls();
 		this.queue = queue || getQueue();
 		this.config = config || getConfig();
+		this.runtimes = runtimes || new RuntimeRegistry();
+		this.worktrees = worktrees;
 
 		// Debug parallel test issue
 		// @ts-expect-error
@@ -107,7 +114,41 @@ export class Conductor extends EventEmitter {
 								}
 							}
 
-							const agent = new WorkerAgent(role as any, undefined, this.pearls);
+							// Resolve isolated worktree path if formula/config requests worktree isolation
+							let workspacePath = process.cwd();
+							const formulaLabel = pearl.labels?.find((l) => l.startsWith("formula:"));
+							const formulaName = formulaLabel?.split(":")[1];
+							const formula = formulaName ? getFormulaRegistry().get(formulaName) : undefined;
+							const needsWorktree =
+								formula?.isolation === "worktree" || this.config.worktree?.enabled === true;
+
+							if (needsWorktree && this.worktrees) {
+								const moleculeId = pearl.parent || pearl.id;
+								const wt = this.worktrees.provision(moleculeId, pearl.title, {
+									setupCommand: this.config.worktree?.setupCommand,
+								});
+								workspacePath = wt.path;
+								this.emitEvent("worktree:provisioned", {
+									moleculeId,
+									pearlId: ticket.pearl_id,
+									path: wt.path,
+									branch: wt.branch,
+									port: wt.port,
+								});
+							}
+
+							const runtime = this.runtimes.resolve(role, this.config, this.pearls);
+							const savedSession = this.queue.getSession(ticket.pearl_id);
+							const mcpServers: RuntimeMcpServerConfig[] = Object.entries(
+								this.config.mcpServers || {},
+							).map(([name, srv]) => ({
+								name,
+								command: srv.command,
+								args: srv.args,
+								env: srv.env,
+								url: srv.url,
+								headers: srv.headers,
+							}));
 
 							try {
 								let prompt = `Process this task: ${pearl.title}`;
@@ -117,13 +158,49 @@ export class Conductor extends EventEmitter {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off and ensure you use 'submit_work' once finished. Check the logs and current state to avoid repeating work.`;
 								}
 
-								const result = await agent.run(
+								const execResult = await runtime.execute({
+									pearl,
+									role,
 									prompt,
-									{ pearlId: ticket.pearl_id, pearl },
-								);
+									workspacePath,
+									resumeSessionId: savedSession?.session_id,
+									mcpServers,
+									onUpdate: (update) => {
+										this.emitEvent("runtime:update", {
+											pearlId: ticket.pearl_id,
+											ticketId: ticket.id,
+											role,
+											update,
+										});
+									},
+								});
+
+								if (execResult.sessionId) {
+									this.queue.saveSession(ticket.pearl_id, runtime.name, execResult.sessionId);
+								}
+
+								if (execResult.status === "failed") {
+									throw new Error(execResult.error || `Runtime '${runtime.name}' failed`);
+								}
 
 								// Check if the pearl was actually transitioned by the agent
 								const finalPearl = await this.pearls.get(ticket.pearl_id);
+
+								if (execResult.status === "needs_human" || finalPearl.status === "needs_human") {
+									logger.info(
+										`[${role}] Worker paused for human decision on ${ticket.pearl_id}.`,
+										{ pearlId: ticket.pearl_id },
+									);
+									this.emitEvent("decision:requested", {
+										pearlId: ticket.pearl_id,
+										pearl: finalPearl,
+									});
+									this.emitEvent("pearl:updated", {
+										pearlId: ticket.pearl_id,
+										pearl: finalPearl,
+									});
+									return execResult.output;
+								}
 
 								if (finalPearl.status === "in_progress") {
 									// Agent exited without calling submit_work
@@ -136,7 +213,7 @@ export class Conductor extends EventEmitter {
 								}
 								this.emitEvent("ticket:completed", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
 								this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: finalPearl });
-								return result;
+								return execResult.output;
 							} catch (error: any) {
 								this.emitEvent("ticket:failed", {
 									ticketId: ticket.id,
@@ -427,8 +504,15 @@ export class Conductor extends EventEmitter {
 					continue;
 				}
 
-				// HITL Protection: NEVER auto-reset HITL tasks
-				if (pearl.labels?.includes("hitl") || pearl.labels?.includes("escalation")) {
+				// HITL / Review Protection: NEVER auto-reset HITL, needs_human, or review tasks
+				if (
+					pearl.status === "needs_human" ||
+					pearl.status === "review" ||
+					pearl.labels?.includes("hitl") ||
+					pearl.labels?.includes("escalation") ||
+					pearl.labels?.includes("needs_human") ||
+					pearl.labels?.includes("review")
+				) {
 					continue;
 				}
 
@@ -560,7 +644,11 @@ export class Conductor extends EventEmitter {
 				}
 
 				// --- HITL Protection ---
-				if (fresh.labels?.includes("hitl") || fresh.labels?.includes("escalation")) {
+				if (
+					fresh.labels?.includes("hitl") ||
+					fresh.labels?.includes("escalation") ||
+					fresh.labels?.includes("needs_human")
+				) {
 					logger.info(`[Router] Skipping HITL/Escalation pearl ${pearl.id} (awaiting human action)`, {
 						pearlId: pearl.id,
 					});

@@ -85,6 +85,15 @@ export class WorkQueue {
 		} catch {
 			/* ignore */
 		}
+
+		this.db.run(`
+			CREATE TABLE IF NOT EXISTS runtime_sessions (
+				pearl_id TEXT PRIMARY KEY,
+				runtime TEXT NOT NULL,
+				session_id TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			)
+		`);
 	}
 
 	enqueue(pearlId: string, priority?: number, targetRole?: string): void {
@@ -412,6 +421,28 @@ export class WorkQueue {
 			.get(role) as { count: number };
 		return result.count;
 	}
+	/**
+	 * Persist external runtime session ID (e.g., ACP sessionId) for resume
+	 */
+	saveSession(pearlId: string, runtime: string, sessionId: string): void {
+		this.db.run(
+			`
+			INSERT OR REPLACE INTO runtime_sessions (pearl_id, runtime, session_id, updated_at)
+			VALUES (?, ?, ?, ?)
+		`,
+			[pearlId, runtime, sessionId, Date.now()],
+		);
+	}
+
+	/**
+	 * Retrieve saved runtime session ID for a pearl
+	 */
+	getSession(pearlId: string): { pearl_id: string; runtime: string; session_id: string; updated_at: number } | null {
+		return this.db
+			.query(`SELECT * FROM runtime_sessions WHERE pearl_id = ?`)
+			.get(pearlId) as { pearl_id: string; runtime: string; session_id: string; updated_at: number } | null;
+	}
+
 	/**
 	 * Close the database connection
 	 */

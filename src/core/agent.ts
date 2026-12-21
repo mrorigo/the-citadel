@@ -723,6 +723,7 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                         "reject_work",
                         "fail_work",
                         "enqueue_task",
+                        "ask_decision",
                     ];
                     if (completionTools.includes(toolName)) {
                         finished = true;

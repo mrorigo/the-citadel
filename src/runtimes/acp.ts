@@ -1,0 +1,282 @@
+import { spawn } from "node:child_process";
+import { Readable, Writable } from "node:stream";
+import {
+	type AgentApp,
+	PROTOCOL_VERSION,
+	type Stream,
+	client,
+	ndJsonStream,
+} from "@agentclientprotocol/sdk";
+import { logger } from "../core/logger";
+import {
+	ACP_PRESETS,
+	type AcpPresetName,
+	type RuntimeExecutionRequest,
+	type RuntimeExecutionResult,
+	type RuntimeMcpServerConfig,
+	type RuntimePermissionRequest,
+	type WorkerRuntime,
+} from "./types";
+
+export interface ACPRuntimeOptions {
+	preset?: AcpPresetName;
+	command?: string;
+	args?: string[];
+	env?: Record<string, string>;
+	/** Optional in-process AgentApp or prebuilt Stream for deterministic tests */
+	target?: Stream | AgentApp;
+}
+
+function toAcpMcpServers(servers: RuntimeMcpServerConfig[] = []) {
+	const mapped: Array<
+		| {
+				name: string;
+				command: string;
+				args: string[];
+				env: Array<{ name: string; value: string }>;
+		  }
+		| {
+				type: "http";
+				name: string;
+				url: string;
+				headers: Array<{ name: string; value: string }>;
+		  }
+	> = [];
+
+	for (const s of servers) {
+		if (s.command) {
+			mapped.push({
+				name: s.name,
+				command: s.command,
+				args: s.args || [],
+				env: Object.entries(s.env || {}).map(([name, value]) => ({ name, value })),
+			});
+		} else if (s.url) {
+			mapped.push({
+				type: "http",
+				name: s.name,
+				url: s.url,
+				headers: Object.entries(s.headers || {}).map(([name, value]) => ({ name, value })),
+			});
+		}
+	}
+	return mapped;
+}
+
+export class ACPRuntime implements WorkerRuntime {
+	public readonly name = "acp";
+	private options: ACPRuntimeOptions;
+
+	constructor(options: ACPRuntimeOptions = {}) {
+		this.options = options;
+	}
+
+	private resolveCommand(): { command: string; args: string[] } {
+		if (this.options.command) {
+			return { command: this.options.command, args: this.options.args || [] };
+		}
+		const preset = this.options.preset || "claude-code";
+		return ACP_PRESETS[preset];
+	}
+
+	async execute(
+		req: RuntimeExecutionRequest,
+		signal?: AbortSignal,
+	): Promise<RuntimeExecutionResult> {
+		let child: ReturnType<typeof spawn> | null = null;
+		let target: Stream | AgentApp;
+		let stderrBuf = "";
+
+		if (this.options.target) {
+			target = this.options.target;
+		} else {
+			const { command, args } = this.resolveCommand();
+			logger.info(`[ACPRuntime] Spawning ACP agent: ${command} ${args.join(" ")}`, {
+				pearlId: req.pearl.id,
+				cwd: req.workspacePath,
+			});
+
+			child = spawn(command, args, {
+				cwd: req.workspacePath,
+				stdio: ["pipe", "pipe", "pipe"],
+				env: { ...process.env, ...(this.options.env || {}) },
+			});
+
+			child.stderr?.on("data", (chunk) => {
+				stderrBuf += chunk.toString();
+			});
+
+			if (!child.stdin || !child.stdout) {
+				child.kill();
+				return {
+					status: "failed",
+					error: `Failed to open stdio pipes for ACP command: ${command}`,
+				};
+			}
+
+			const output = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
+			const input = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
+			target = ndJsonStream(output, input);
+		}
+
+		let collectedText = "";
+		let needsHumanTriggered = false;
+		let activeSessionId: string | undefined;
+
+		const app = client()
+			.onNotification("session/update", ({ params }) => {
+				const update = params.update;
+				if (!update) return;
+
+				if (update.sessionUpdate === "agent_message_chunk") {
+					const text = update.content?.type === "text" ? update.content.text : "";
+					collectedText += text;
+					req.onUpdate?.({ kind: "text", content: text, raw: update });
+				} else if (update.sessionUpdate === "agent_thought_chunk") {
+					const text = update.content?.type === "text" ? update.content.text : "";
+					req.onUpdate?.({ kind: "thought", content: text, raw: update });
+				} else if (update.sessionUpdate === "tool_call") {
+					req.onUpdate?.({
+						kind: "tool_call",
+						toolName: update.title,
+						toolCallId: update.toolCallId,
+						status: update.status,
+						raw: update,
+					});
+				} else if (update.sessionUpdate === "tool_call_update") {
+					req.onUpdate?.({
+						kind: "tool_result",
+						toolCallId: update.toolCallId,
+						status: update.status ?? undefined,
+						raw: update,
+					});
+				} else if (update.sessionUpdate === "plan") {
+					req.onUpdate?.({ kind: "plan", raw: update });
+				} else {
+					req.onUpdate?.({ kind: "raw", raw: update });
+				}
+			})
+			.onRequest("session/request_permission", async ({ params }) => {
+				const options = (params.options || []).map((o) => ({
+					optionId: o.optionId,
+					name: o.name,
+					kind: o.kind,
+				}));
+
+				const permReq: RuntimePermissionRequest = {
+					sessionId: params.sessionId,
+					toolName: params.toolCall?.title ?? undefined,
+					title: params.toolCall?.title ?? undefined,
+					paths: params.toolCall?.locations?.map((l) => l.path) || [],
+					options,
+				};
+
+				if (req.onPermissionRequest) {
+					const decision = await req.onPermissionRequest(permReq);
+					if (decision.decision === "allow") {
+						const allowOpt =
+							options.find((o) => o.optionId === decision.optionId) ||
+							options.find((o) => o.kind === "allow_once" || o.kind === "allow_always") ||
+							options[0];
+						if (allowOpt) {
+							return { outcome: { outcome: "selected", optionId: allowOpt.optionId } };
+						}
+					}
+					if (decision.decision === "needs_human") {
+						needsHumanTriggered = true;
+					}
+					const rejectOpt = options.find(
+						(o) => o.kind === "reject_once" || o.kind === "reject_always",
+					);
+					if (rejectOpt && decision.decision === "deny") {
+						return { outcome: { outcome: "selected", optionId: rejectOpt.optionId } };
+					}
+					return { outcome: { outcome: "cancelled" } };
+				}
+
+				// Default policy when no handler is provided: allow_once inside isolated worktree
+				const defaultAllow =
+					options.find((o) => o.kind === "allow_once" || o.kind === "allow_always") ||
+					options[0];
+				if (defaultAllow) {
+					return { outcome: { outcome: "selected", optionId: defaultAllow.optionId } };
+				}
+				return { outcome: { outcome: "cancelled" } };
+			});
+
+		try {
+			const result = await app.connectWith(target, async (cx) => {
+				const initRes = await cx.request("initialize", {
+					protocolVersion: PROTOCOL_VERSION,
+					clientInfo: { name: "the-citadel", version: "0.13.0" },
+					clientCapabilities: {},
+				});
+
+				const mcpServers = toAcpMcpServers(req.mcpServers);
+				const canLoadSession = Boolean(initRes.agentCapabilities?.loadSession);
+
+				let promptText = req.prompt;
+				if (req.systemInstructions) {
+					promptText = `${req.systemInstructions}\n\n---\n\n${req.prompt}`;
+				}
+
+				if (req.resumeSessionId && canLoadSession) {
+					await cx.request("session/load", {
+						sessionId: req.resumeSessionId,
+						cwd: req.workspacePath,
+						mcpServers,
+					});
+					activeSessionId = req.resumeSessionId;
+				} else {
+					if (req.resumeSessionId && !canLoadSession) {
+						promptText = `# RESUMED SESSION (Fresh Context Fallback)\nPrevious session ${req.resumeSessionId} could not be replayed because this agent does not support session/load. Continue from the current workspace state.\n\n${promptText}`;
+					}
+					const sessionRes = await cx.request<{ sessionId: string }>("session/new", {
+						cwd: req.workspacePath,
+						mcpServers,
+					});
+					activeSessionId = sessionRes.sessionId;
+				}
+
+				const onAbort = () => {
+					if (activeSessionId) {
+						void cx.notify("session/cancel", { sessionId: activeSessionId }).catch(() => {});
+					}
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
+
+				try {
+					const promptRes = await cx.request<{ stopReason?: string }>("session/prompt", {
+						sessionId: activeSessionId,
+						prompt: [{ type: "text", text: promptText }],
+					});
+
+					return {
+						status: needsHumanTriggered ? ("needs_human" as const) : ("completed" as const),
+						sessionId: activeSessionId,
+						stopReason: promptRes.stopReason,
+						output: collectedText.trim() || undefined,
+					};
+				} finally {
+					signal?.removeEventListener("abort", onAbort);
+				}
+			});
+
+			return result;
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger.error(`[ACPRuntime] Execution failed for ${req.pearl.id}: ${message}`, {
+				stderr: stderrBuf.slice(-1000),
+			});
+			return {
+				status: needsHumanTriggered ? "needs_human" : "failed",
+				sessionId: activeSessionId,
+				error: stderrBuf ? `${message}\n${stderrBuf.slice(-500)}` : message,
+			};
+		} finally {
+			if (child && !child.killed) {
+				child.kill("SIGTERM");
+			}
+		}
+	}
+}

@@ -12,6 +12,7 @@ import {
     createReportProgressTool,
     createSubmitWorkTool,
 } from "../tools/worker";
+import { createAskDecisionTool } from "../tools/decision";
 import { createInspectResultTool } from "../tools/inspection";
 
 export class WorkerAgent extends CoreAgent {
@@ -32,6 +33,7 @@ export class WorkerAgent extends CoreAgent {
         this.registerSdkTool("report_progress", createReportProgressTool({}, this.pearlsClient));
         this.registerSdkTool("delegate_task", createDelegateTaskTool({}, this.pearlsClient));
         this.registerSdkTool("inspect_result", createInspectResultTool({}, this.pearlsClient));
+        this.registerSdkTool("ask_decision", createAskDecisionTool({}, this.pearlsClient));
     }
 
     protected override async getDynamicTools(
@@ -72,6 +74,7 @@ export class WorkerAgent extends CoreAgent {
             report_progress: createReportProgressTool(ctx, this.pearlsClient),
             delegate_task: createDelegateTaskTool(ctx, this.pearlsClient),
             inspect_result: createInspectResultTool(ctx, this.pearlsClient),
+            ask_decision: createAskDecisionTool(ctx, this.pearlsClient),
         };
     }
 

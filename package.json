@@ -43,6 +43,7 @@
     "typescript": "^5.9.3"
   },
   "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
     "@ai-sdk/anthropic": "^3.0.23",
     "@ai-sdk/openai": "^3.0.18",
     "@iarna/toml": "^2.2.5",

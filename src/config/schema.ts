@@ -27,6 +27,12 @@ export const ConfigSchema = z.object({
 		z.object({
 			provider: z.enum(["openai", "anthropic", "ollama"]),
 			model: z.string(),
+			runtime: z.enum(["ai-sdk", "acp"]).default("ai-sdk").optional(),
+			acpPreset: z.enum(["claude-code", "codex", "gemini", "opencode"]).optional(),
+			acpCommand: z.string().optional(),
+			acpArgs: z.array(z.string()).optional(),
+			acpEnv: z.record(z.string(), z.string()).optional(),
+			effort: z.enum(["low", "medium", "high"]).optional(),
 			mcpTools: z.array(z.string()).optional(),
 			mcpResources: z.record(z.string(), z.array(z.string())).optional(),
 		}),
@@ -78,6 +84,14 @@ export const ConfigSchema = z.object({
 		binary: z.string().default("prl"),
 		autoSync: z.boolean().default(true),
 	}),
+
+	worktree: z
+		.object({
+			enabled: z.boolean().default(false),
+			basePort: z.number().default(4200),
+			setupCommand: z.string().optional(),
+		})
+		.optional(),
 
 	bridge: z
 		.object({

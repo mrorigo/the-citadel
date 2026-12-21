@@ -8,12 +8,15 @@ import { type PearlStatus, PearlStatusSchema, type PearlsClient, getPearls } fro
 import { type WorkQueue, getQueue } from "../core/queue";
 import { type Conductor, type ConductorEvent } from "../services/conductor";
 import { type WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
+import type { WorktreeManager } from "../services/worktree-manager";
+import { SisyphusMcpHandler } from "./mcp-server";
 
 export interface DaemonServerOptions {
 	conductor: Conductor;
 	pearls?: PearlsClient;
 	queue?: WorkQueue;
 	workflowEngine?: WorkflowEngine;
+	worktrees?: WorktreeManager;
 	host?: string;
 	port?: number;
 	token?: string;
@@ -32,6 +35,8 @@ export class DaemonServer {
 	private pearls: PearlsClient;
 	private queue: WorkQueue;
 	private workflowEngine: WorkflowEngine;
+	private worktrees?: WorktreeManager;
+	private mcpHandler: SisyphusMcpHandler;
 	private host: string;
 	private port: number;
 	private token?: string;
@@ -47,6 +52,12 @@ export class DaemonServer {
 		this.pearls = options.pearls || options.conductor.getPearlsClient() || getPearls();
 		this.queue = options.queue || options.conductor.getQueueInstance() || getQueue();
 		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
+		this.worktrees = options.worktrees;
+		this.mcpHandler = new SisyphusMcpHandler({
+			conductor: this.conductor,
+			pearls: this.pearls,
+			workflowEngine: this.workflowEngine,
+		});
 		this.host = options.host || "127.0.0.1";
 		this.port = options.port ?? 4141;
 		this.token = options.token;
@@ -258,6 +269,11 @@ export class DaemonServer {
 				return this.json({ moleculeId }, 201);
 			}
 
+			// GET /api/worktrees
+			if (method === "GET" && path === "/api/worktrees") {
+				return this.json({ worktrees: this.worktrees ? this.worktrees.list() : [] });
+			}
+
 			// GET /api/formulas
 			if (method === "GET" && path === "/api/formulas") {
 				const formulas: Array<{ name: string; content: string }> = [];
@@ -350,6 +366,33 @@ export class DaemonServer {
 						return undefined;
 					}
 					return new Response("WebSocket upgrade failed", { status: 400 });
+				}
+
+				if (url.pathname === "/mcp" && req.method === "POST") {
+					if (!this.isAuthorized(req, url)) {
+						return this.json({ error: "Unauthorized" }, 401);
+					}
+					return (async () => {
+						try {
+							const body = (await req.json()) as {
+								jsonrpc: "2.0";
+								id?: string | number | null;
+								method: string;
+								params?: Record<string, unknown>;
+							};
+							const response = await this.mcpHandler.handle(body);
+							return this.json(response);
+						} catch (err) {
+							return this.json(
+								{
+									jsonrpc: "2.0",
+									id: null,
+									error: { code: -32700, message: `Parse error: ${String(err)}` },
+								},
+								400,
+							);
+						}
+					})();
 				}
 
 				if (url.pathname.startsWith("/api/")) {

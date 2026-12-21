@@ -11,10 +11,40 @@ import { getGlobalSingleton, setGlobalSingleton } from "./registry";
 export const PearlStatusSchema = z.enum([
     "open",
     "in_progress",
+    "needs_human",
     "verify",
+    "review",
     "done",
 ]);
 export type PearlStatus = z.infer<typeof PearlStatusSchema>;
+
+export const DecisionOptionSchema = z.object({
+    id: z.string(),
+    label: z.string(),
+    rationale: z.string().optional(),
+    recommended: z.boolean().default(false),
+});
+
+export const DecisionRequestSchema = z.object({
+    id: z.string(),
+    question: z.string(),
+    options: z.array(DecisionOptionSchema).min(2),
+    context_refs: z.array(z.string()).optional(),
+    allow_free_text: z.boolean().default(true),
+    created_at: z.string(),
+    resolution: z
+        .object({
+            option_id: z.string().optional(),
+            free_text: z.string().optional(),
+            resolved_by: z.string(),
+            resolved_at: z.string(),
+            record_adr: z.boolean().optional(),
+        })
+        .optional(),
+});
+
+export type DecisionOption = z.infer<typeof DecisionOptionSchema>;
+export type DecisionRequest = z.infer<typeof DecisionRequestSchema>;
 
 export const PearlPrioritySchema = z.any().transform((val) => {
     if (typeof val === "number") return val as 0 | 1 | 2 | 3 | 4;
@@ -288,7 +318,11 @@ export class PearlsClient {
         if (rawStatus === "closed") {
             status = "done";
         } else if (rawStatus === "inprogress" || rawStatus === "in_progress") {
-            if (raw.labels?.includes("verify")) {
+            if (raw.labels?.includes("needs_human")) {
+                status = "needs_human";
+            } else if (raw.labels?.includes("review")) {
+                status = "review";
+            } else if (raw.labels?.includes("verify")) {
                 status = "verify";
             } else {
                 status = "in_progress";
@@ -375,9 +409,14 @@ export class PearlsClient {
     async list(status?: PearlStatus): Promise<Pearl[]> {
         const args = ["list"];
         if (status === "done") args.push("--status", "closed");
-        else if (status === "verify") args.push("--status", "in_progress");
-        else if (status === "in_progress") args.push("--status", "in_progress");
-        else if (status === "open") args.push("--status", "open");
+        else if (
+            status === "verify" ||
+            status === "review" ||
+            status === "needs_human" ||
+            status === "in_progress"
+        ) {
+            args.push("--status", "in_progress");
+        } else if (status === "open") args.push("--status", "open");
 
         args.push("--format", "json");
         const output = await this.runCommand(args);
@@ -484,30 +523,30 @@ export class PearlsClient {
             if (!current) current = await this.get(id);
 
             // Domain status -> CLI status mapping
-            let targetCliStatus = "";
-            if (changes.status === "done") targetCliStatus = "closed";
-            else if (changes.status === "verify") targetCliStatus = "in_progress";
-            else if (changes.status === "in_progress") targetCliStatus = "in_progress";
-            else if (changes.status === "open") targetCliStatus = "open";
-
-            // Map current domain status back to raw CLI status for comparison
-            let currentCliStatus = "";
-            if (current.status === "done") currentCliStatus = "closed";
-            else if (current.status === "verify") currentCliStatus = "in_progress";
-            else if (current.status === "in_progress") currentCliStatus = "in_progress";
-            else if (current.status === "open") currentCliStatus = "open";
+            const toCliStatus = (s: PearlStatus) => {
+                if (s === "done") return "closed";
+                if (s === "open") return "open";
+                return "in_progress";
+            };
+            const targetCliStatus = toCliStatus(changes.status);
+            const currentCliStatus = toCliStatus(current.status);
 
             if (targetCliStatus && targetCliStatus !== currentCliStatus) {
                 args.push("--status", targetCliStatus);
             }
 
-            // Handle labels for 'verify'
-            if (changes.status === "verify") {
-                args.push("--add-label", "verify");
-            } else if (changes.status === "in_progress") {
-                args.push("--remove-label", "verify");
-            } else if (changes.status === "open") {
-                args.push("--remove-label", "verify");
+            // Mutually exclusive domain status labels on 'in_progress'
+            const statusLabels: Array<{ status: PearlStatus; label: string }> = [
+                { status: "verify", label: "verify" },
+                { status: "review", label: "review" },
+                { status: "needs_human", label: "needs_human" },
+            ];
+            for (const entry of statusLabels) {
+                if (changes.status === entry.status) {
+                    args.push("--add-label", entry.label);
+                } else {
+                    args.push("--remove-label", entry.label);
+                }
             }
         }
 
@@ -581,9 +620,11 @@ export class PearlsClient {
 
     private validateTransition(current: Pearl, next: PearlStatus) {
         const validTransitions: Record<PearlStatus, PearlStatus[]> = {
-            open: ["in_progress", "done"],
-            in_progress: ["verify", "open"],
-            verify: ["done", "in_progress", "open"],
+            open: ["in_progress", "needs_human", "done"],
+            in_progress: ["needs_human", "verify", "review", "open"],
+            needs_human: ["in_progress", "open", "done"],
+            verify: ["review", "done", "in_progress", "needs_human", "open"],
+            review: ["done", "in_progress", "needs_human", "open"],
             done: ["in_progress", "open"],
         };
 
