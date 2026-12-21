@@ -204,6 +204,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 		.option("-p, --port <port>", "Port to listen on", "4141")
 		.option("-H, --host <host>", "Host to bind to", "127.0.0.1")
 		.option("-t, --token <token>", "Optional bearer token for remote/LAN access")
+		.option("-s, --static-dir <dir>", "Optional static web UI directory to serve")
 		.option("--no-conductor", "Start API server without auto-starting the Conductor loop")
 		.action(async (options) => {
 			try {
@@ -214,6 +215,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 					host: options.host,
 					port: Number.parseInt(options.port, 10),
 					token: options.token || process.env.CITADEL_DAEMON_TOKEN,
+					staticDir: options.staticDir,
 				});
 
 				process.on("SIGINT", async () => {
