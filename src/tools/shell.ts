@@ -31,13 +31,17 @@ export const runCommandTool = {
 				.describe("Whether to run the command in the background (default: false)"),
 		})
 		.loose(),
-	handler: async (args: {
-		command?: string | string[];
-		cmd?: string | string[];
-		timeout?: number;
-		background?: boolean;
-		[key: string]: unknown;
-	}) => {
+	handler: async (
+		args: {
+			command?: string | string[];
+			cmd?: string | string[];
+			timeout?: number;
+			background?: boolean;
+			[key: string]: unknown;
+		},
+		_pearlsClient?: unknown,
+		toolContext?: { workspacePath?: string },
+	) => {
 		// Normalize: accept both 'command' and 'cmd', convert arrays to strings
 		let command: string | undefined;
 		if (args.command) {
@@ -57,12 +61,14 @@ export const runCommandTool = {
 
 		const timeout = args.timeout ?? 60000;
 		const background = args.background === true;
+		const cwd = toolContext?.workspacePath || process.cwd();
 
-		logger.debug(`[Shell] Running command: ${command} (timeout: ${timeout}, background: ${background})`);
+		logger.debug(`[Shell] Running command: ${command} (cwd: ${cwd}, timeout: ${timeout}, background: ${background})`);
 
 		if (background) {
 			try {
 				const child = spawn(command, {
+					cwd,
 					shell: true,
 					detached: true,
 					stdio: 'ignore',
@@ -83,7 +89,7 @@ export const runCommandTool = {
 		}
 
 		return new Promise((resolve) => {
-			const child = spawn(command, { shell: true });
+			const child = spawn(command, { cwd, shell: true });
 			let stdout = "";
 			let stderr = "";
 

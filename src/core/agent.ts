@@ -43,6 +43,7 @@ function smartTruncate(obj: any, limit: number = 500): any {
 
 export interface AgentContext {
     pearlId?: string;
+    workspacePath?: string;
     [key: string]: unknown;
 }
 
@@ -179,6 +180,7 @@ export abstract class CoreAgent {
     protected async checkPermissions(
         toolName: string,
         args: Record<string, unknown>,
+        workspacePath?: string,
     ): Promise<{ allowed: boolean; error?: string }> {
         // 1. Identify target paths
         const targets: string[] = [];
@@ -196,9 +198,7 @@ export abstract class CoreAgent {
         if (targets.length === 0 && !toolName.includes("run_command"))
             return { allowed: true };
 
-        // For simplicity in this reference implementation, we assume CWD is process.cwd()
-        // currently the cwd for agents is fixed to the project root
-        const cwd = process.cwd();
+        const cwd = workspacePath || process.cwd();
         const projectContext = await getProjectContext().resolveContext(cwd, cwd);
 
         // Backward compatibility: Fallback to sensible defaults if frontmatter is missing
@@ -306,12 +306,14 @@ export abstract class CoreAgent {
         this.dynamicTools = await this.getDynamicTools(context);
 
         // 1. Resolve Context and Build Prompt using InstructionService
+        const workspacePath = context?.workspacePath || process.cwd();
         const instructionService = getInstructionService();
         const baseSystem = await instructionService.buildPrompt(
             {
                 role: this.role,
                 pearlId: context?.pearlId,
                 labels: context?.labels as string[] | undefined,
+                workspacePath,
                 context: context,
             },
             `You are a ${this.role}. Execute the request.
@@ -391,7 +393,7 @@ export abstract class CoreAgent {
             } catch (error: any) {
                 // LLM Traceability Enhancement
                 const traceId = `trace_${Date.now()}_${context?.pearlId || "unknown"}`;
-                const traceDir = join(process.cwd(), ".citadel", "traces");
+                const traceDir = join(workspacePath, ".citadel", "traces");
                 const tracePath = join(traceDir, `${traceId}.json`);
 
                 const errorMetadata = {
@@ -624,6 +626,7 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                     const perm = await this.checkPermissions(
                         toolName,
                         validatedInput as Record<string, unknown>,
+                        workspacePath,
                     );
                     if (!perm.allowed) {
                         logger.warn(
@@ -648,8 +651,8 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                         toolName.includes("list_directory")
                     ) {
                         const projectContext = await getProjectContext().resolveContext(
-                            process.cwd(),
-                            process.cwd(),
+                            workspacePath,
+                            workspacePath,
                         );
 
                         const ignored = getIgnoredPatterns();

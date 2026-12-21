@@ -1,0 +1,419 @@
+import { existsSync } from "node:fs";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import type { Server, ServerWebSocket } from "bun";
+import { getFormulaRegistry } from "../core/formula";
+import { logger } from "../core/logger";
+import { type PearlStatus, PearlStatusSchema, type PearlsClient, getPearls } from "../core/pearls";
+import { type WorkQueue, getQueue } from "../core/queue";
+import { type Conductor, type ConductorEvent } from "../services/conductor";
+import { type WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
+
+export interface DaemonServerOptions {
+	conductor: Conductor;
+	pearls?: PearlsClient;
+	queue?: WorkQueue;
+	workflowEngine?: WorkflowEngine;
+	host?: string;
+	port?: number;
+	token?: string;
+	formulasDir?: string;
+	staticDir?: string;
+}
+
+interface WsClientData {
+	subscribedPearlId?: string;
+}
+
+const FORMULA_NAME_REGEX = /^[a-zA-Z0-9_-]+$/;
+
+export class DaemonServer {
+	private conductor: Conductor;
+	private pearls: PearlsClient;
+	private queue: WorkQueue;
+	private workflowEngine: WorkflowEngine;
+	private host: string;
+	private port: number;
+	private token?: string;
+	private formulasDir: string;
+	private staticDir?: string;
+
+	private server: Server<WsClientData> | null = null;
+	private clients = new Set<ServerWebSocket<WsClientData>>();
+	private eventListener: ((event: ConductorEvent) => void) | null = null;
+
+	constructor(options: DaemonServerOptions) {
+		this.conductor = options.conductor;
+		this.pearls = options.pearls || options.conductor.getPearlsClient() || getPearls();
+		this.queue = options.queue || options.conductor.getQueueInstance() || getQueue();
+		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
+		this.host = options.host || "127.0.0.1";
+		this.port = options.port ?? 4141;
+		this.token = options.token;
+		this.formulasDir = options.formulasDir || resolve(process.cwd(), ".citadel", "formulas");
+		this.staticDir = options.staticDir;
+	}
+
+	public get url(): string {
+		if (!this.server) return `http://${this.host}:${this.port}`;
+		return `http://${this.server.hostname}:${this.server.port}`;
+	}
+
+	public get actualPort(): number {
+		return this.server?.port ?? this.port;
+	}
+
+	private isAuthorized(req: Request, url: URL): boolean {
+		if (!this.token) return true;
+		const authHeader = req.headers.get("authorization");
+		if (authHeader === `Bearer ${this.token}`) return true;
+		if (url.searchParams.get("token") === this.token) return true;
+		return false;
+	}
+
+	private json(data: unknown, status = 200): Response {
+		return new Response(JSON.stringify(data), {
+			status,
+			headers: {
+				"content-type": "application/json",
+				"access-control-allow-origin": "*",
+				"access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+				"access-control-allow-headers": "content-type, authorization",
+			},
+		});
+	}
+
+	private broadcast(event: ConductorEvent): void {
+		const payload = JSON.stringify(event);
+		for (const ws of this.clients) {
+			try {
+				if (ws.data?.subscribedPearlId && event.pearlId && event.pearlId !== ws.data.subscribedPearlId) {
+					continue;
+				}
+				ws.send(payload);
+			} catch (err) {
+				logger.debug("[DaemonServer] Failed to send WS frame", { error: String(err) });
+			}
+		}
+	}
+
+	private async handleApi(req: Request, url: URL): Promise<Response> {
+		if (req.method === "OPTIONS") {
+			return new Response(null, {
+				status: 204,
+				headers: {
+					"access-control-allow-origin": "*",
+					"access-control-allow-methods": "GET, POST, PUT, DELETE, OPTIONS",
+					"access-control-allow-headers": "content-type, authorization",
+				},
+			});
+		}
+
+		if (!this.isAuthorized(req, url)) {
+			return this.json({ error: "Unauthorized" }, 401);
+		}
+
+		const path = url.pathname;
+		const method = req.method;
+
+		try {
+			// GET /api/health
+			if (method === "GET" && path === "/api/health") {
+				return this.json({
+					status: "ok",
+					conductor: this.conductor.getStatus(),
+					timestamp: new Date().toISOString(),
+				});
+			}
+
+			// POST /api/conductor/start | /stop
+			if (method === "POST" && path === "/api/conductor/start") {
+				await this.conductor.start();
+				return this.json({ status: "started", conductor: this.conductor.getStatus() });
+			}
+			if (method === "POST" && path === "/api/conductor/stop") {
+				await this.conductor.stop();
+				return this.json({ status: "stopped", conductor: this.conductor.getStatus() });
+			}
+
+			// GET /api/pearls
+			if (method === "GET" && path === "/api/pearls") {
+				const statusParam = url.searchParams.get("status");
+				let pearls;
+				if (statusParam) {
+					const parsedStatus = PearlStatusSchema.safeParse(statusParam);
+					if (!parsedStatus.success) {
+						return this.json({ error: `Invalid status filter: ${statusParam}` }, 400);
+					}
+					pearls = await this.pearls.list(parsedStatus.data);
+				} else {
+					pearls = await this.pearls.getAll();
+				}
+				const tickets = this.queue.getAllTickets();
+				return this.json({ pearls, tickets });
+			}
+
+			// GET /api/pearls/:id
+			const pearlDetailMatch = path.match(/^\/api\/pearls\/([^/]+)$/);
+			if (method === "GET" && pearlDetailMatch?.[1]) {
+				const id = decodeURIComponent(pearlDetailMatch[1]);
+				const pearl = await this.pearls.get(id);
+				const comments = await this.pearls.listComments(id).catch(() => []);
+				const latestTicket = this.queue.getLatestTicket(id);
+				const activeTicket = this.queue.getActiveTicket(id);
+				return this.json({ pearl, comments, latestTicket, activeTicket });
+			}
+
+			// POST /api/pearls/:id/transition
+			const transitionMatch = path.match(/^\/api\/pearls\/([^/]+)\/transition$/);
+			if (method === "POST" && transitionMatch?.[1]) {
+				const id = decodeURIComponent(transitionMatch[1]);
+				const body = (await req.json()) as {
+					status: PearlStatus;
+					acceptance_test?: string;
+					labels?: string[];
+				};
+				const parsedStatus = PearlStatusSchema.safeParse(body.status);
+				if (!parsedStatus.success) {
+					return this.json({ error: `Invalid target status: ${body.status}` }, 400);
+				}
+				const updated = await this.pearls.update(id, {
+					status: parsedStatus.data,
+					acceptance_test: body.acceptance_test,
+					labels: body.labels,
+				});
+				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+				return this.json({ pearl: updated });
+			}
+
+			// POST /api/pearls/:id/decision
+			const decisionMatch = path.match(/^\/api\/pearls\/([^/]+)\/decision$/);
+			if (method === "POST" && decisionMatch?.[1]) {
+				const id = decodeURIComponent(decisionMatch[1]);
+				const body = (await req.json()) as {
+					optionId?: string;
+					freeText?: string;
+					resolvedBy?: string;
+					recordAdr?: boolean;
+				};
+				const current = await this.pearls.get(id);
+				const resolution = {
+					option_id: body.optionId,
+					free_text: body.freeText,
+					resolved_by: body.resolvedBy || "human",
+					resolved_at: new Date().toISOString(),
+					record_adr: body.recordAdr === true,
+				};
+				const existingContext = current.context || {};
+				const history = Array.isArray(existingContext.decisions)
+					? [...(existingContext.decisions as unknown[]), resolution]
+					: [resolution];
+
+				const updated = await this.pearls.update(id, {
+					status: "open",
+					context: {
+						...existingContext,
+						last_decision: resolution,
+						decisions: history,
+					},
+					// @ts-expect-error remove_labels is supported by PearlsClient.update
+					remove_labels: ["hitl", "escalation", "needs_human"],
+				});
+				await this.pearls.addComment(
+					id,
+					`Decision resolved by ${resolution.resolved_by}: ${body.optionId || body.freeText || "(empty)"}`,
+				);
+				this.conductor.emitEvent("decision:resolved", { pearlId: id, resolution });
+				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+				return this.json({ pearl: updated, resolution });
+			}
+
+			// POST /api/pearls/:id/reset
+			const resetMatch = path.match(/^\/api\/pearls\/([^/]+)\/reset$/);
+			if (method === "POST" && resetMatch?.[1]) {
+				const id = decodeURIComponent(resetMatch[1]);
+				this.queue.resetPearl(id);
+				const updated = await this.pearls.update(id, { status: "open" });
+				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+				return this.json({ pearl: updated, reset: true });
+			}
+
+			// POST /api/molecules
+			if (method === "POST" && path === "/api/molecules") {
+				const body = (await req.json()) as {
+					formula: string;
+					vars?: Record<string, string>;
+					parentContextId?: string;
+				};
+				if (!body.formula) {
+					return this.json({ error: "Missing required field: formula" }, 400);
+				}
+				await this.workflowEngine.init();
+				const moleculeId = await this.workflowEngine.instantiateFormula(
+					body.formula,
+					body.vars || {},
+					body.parentContextId,
+				);
+				this.conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula: body.formula });
+				return this.json({ moleculeId }, 201);
+			}
+
+			// GET /api/formulas
+			if (method === "GET" && path === "/api/formulas") {
+				const formulas: Array<{ name: string; content: string }> = [];
+				if (existsSync(this.formulasDir)) {
+					const files = await readdir(this.formulasDir);
+					for (const file of files) {
+						if (!file.endsWith(".toml")) continue;
+						const content = await readFile(join(this.formulasDir, file), "utf-8");
+						formulas.push({ name: file.replace(/\.toml$/, ""), content });
+					}
+				}
+				return this.json({ formulas });
+			}
+
+			// PUT /api/formulas/:name
+			const formulaMatch = path.match(/^\/api\/formulas\/([^/]+)$/);
+			if (method === "PUT" && formulaMatch?.[1]) {
+				const name = decodeURIComponent(formulaMatch[1]);
+				if (!FORMULA_NAME_REGEX.test(name)) {
+					return this.json({ error: "Invalid formula name (alphanumeric, -, _ only)" }, 400);
+				}
+				const body = (await req.json()) as { content: string };
+				if (typeof body.content !== "string") {
+					return this.json({ error: "Missing required string field: content" }, 400);
+				}
+				await mkdir(this.formulasDir, { recursive: true });
+				const filePath = join(this.formulasDir, `${name}.toml`);
+				await writeFile(filePath, body.content, "utf-8");
+				await getFormulaRegistry().loadAll().catch(() => {});
+				return this.json({ name, saved: true });
+			}
+
+			return this.json({ error: "Not found" }, 404);
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger.error(`[DaemonServer] API error on ${method} ${path}:`, error);
+			return this.json({ error: message }, 500);
+		}
+	}
+
+	private async handleStatic(url: URL): Promise<Response> {
+		if (!this.staticDir || !existsSync(this.staticDir)) {
+			return this.json({
+				name: "The Citadel Daemon",
+				status: "running",
+				api: "/api/health",
+				ws: "/ws",
+			});
+		}
+
+		const relPath = url.pathname === "/" ? "index.html" : url.pathname.replace(/^\/+/, "");
+		const fullPath = resolve(this.staticDir, relPath);
+		if (!fullPath.startsWith(resolve(this.staticDir))) {
+			return new Response("Forbidden", { status: 403 });
+		}
+
+		const file = Bun.file(fullPath);
+		if (await file.exists()) {
+			return new Response(file);
+		}
+
+		// SPA fallback to index.html
+		const indexFile = Bun.file(join(this.staticDir, "index.html"));
+		if (await indexFile.exists()) {
+			return new Response(indexFile);
+		}
+		return new Response("Not Found", { status: 404 });
+	}
+
+	public start(): Server<WsClientData> {
+		if (this.server) return this.server;
+
+		this.eventListener = (event: ConductorEvent) => {
+			this.broadcast(event);
+		};
+		this.conductor.on("event", this.eventListener);
+
+		this.server = Bun.serve<WsClientData>({
+			hostname: this.host,
+			port: this.port,
+			fetch: (req, server) => {
+				const url = new URL(req.url);
+
+				if (url.pathname === "/ws") {
+					if (!this.isAuthorized(req, url)) {
+						return new Response("Unauthorized", { status: 401 });
+					}
+					const subscribedPearlId = url.searchParams.get("pearlId") || undefined;
+					if (server.upgrade(req, { data: { subscribedPearlId } })) {
+						return undefined;
+					}
+					return new Response("WebSocket upgrade failed", { status: 400 });
+				}
+
+				if (url.pathname.startsWith("/api/")) {
+					return this.handleApi(req, url);
+				}
+
+				return this.handleStatic(url);
+			},
+			websocket: {
+				open: (ws) => {
+					this.clients.add(ws);
+					ws.send(
+						JSON.stringify({
+							type: "conductor:status",
+							timestamp: new Date().toISOString(),
+							...this.conductor.getStatus(),
+						}),
+					);
+				},
+				close: (ws) => {
+					this.clients.delete(ws);
+				},
+				message: (ws, message) => {
+					try {
+						const parsed = JSON.parse(String(message)) as { subscribePearlId?: string | null };
+						if ("subscribePearlId" in parsed) {
+							ws.data = {
+								subscribedPearlId: parsed.subscribePearlId || undefined,
+							};
+						}
+					} catch {
+						// Ignore malformed client frames
+					}
+				},
+			},
+		});
+
+		logger.info(`[DaemonServer] Listening on ${this.url}`);
+		return this.server;
+	}
+
+	public stop(): void {
+		if (this.eventListener) {
+			this.conductor.off("event", this.eventListener);
+			this.eventListener = null;
+		}
+		for (const ws of this.clients) {
+			try {
+				ws.close();
+			} catch {
+				// ignore
+			}
+		}
+		this.clients.clear();
+		if (this.server) {
+			this.server.stop(true);
+			this.server = null;
+			logger.info("[DaemonServer] Stopped");
+		}
+	}
+}
+
+export function startDaemon(options: DaemonServerOptions): DaemonServer {
+	const daemon = new DaemonServer(options);
+	daemon.start();
+	return daemon;
+}

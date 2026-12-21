@@ -1,6 +1,7 @@
 export { loadConfig, setConfig, getConfig } from "./config";
 export { getQueue } from "./core/queue";
-export { Conductor } from "./services/conductor";
+export { Conductor, type ConductorEvent, type ConductorEventType } from "./services/conductor";
+export { DaemonServer, startDaemon, type DaemonServerOptions } from "./daemon/server";
 export { getWorkflowEngine } from "./services/workflow-engine";
 export { getFormulaRegistry, type Formula } from "./core/formula";
 export { startBridge } from "./bridge/index";

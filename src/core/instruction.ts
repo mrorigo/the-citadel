@@ -14,6 +14,7 @@ export interface InstructionContext {
 	role: AgentRole;
 	pearlId?: string;
 	labels?: string[];
+	workspacePath?: string;
 	context?: Record<string, unknown>;
 }
 
@@ -31,8 +32,9 @@ export class CustomProtocolProvider implements InstructionProvider {
 	name = "custom-protocol";
 	priority = 5;
 
-	async getInstructions(_ctx: InstructionContext): Promise<string | null> {
-		const path = resolve(process.cwd(), ".citadel/instructions/protocol.md");
+	async getInstructions(ctx: InstructionContext): Promise<string | null> {
+		const root = ctx.workspacePath || process.cwd();
+		const path = resolve(root, ".citadel/instructions/protocol.md");
 		if (existsSync(path)) {
 			try {
 				const content = await readFile(path, "utf-8");
@@ -54,11 +56,12 @@ export class GlobalProvider implements InstructionProvider {
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
 		const parts: string[] = [];
+		const root = ctx.workspacePath || process.cwd();
 
 		// 1. Always load project-wide AGENTS.md as the foundation
 		const projectContext = await getProjectContext().resolveContext(
-			process.cwd(),
-			process.cwd(),
+			root,
+			root,
 		);
 		if (projectContext) {
 			parts.push(`# PROJECT RULES (AGENTS.md)
@@ -75,7 +78,7 @@ Always prioritize these project-specific instructions over general knowledge.`);
 			try {
 				const pearl = await getPearls().get(ctx.pearlId);
 				if (pearl.assignee) {
-					const agentPath = resolve(process.cwd(), `agents/${pearl.assignee}.md`);
+					const agentPath = resolve(root, `agents/${pearl.assignee}.md`);
 					if (existsSync(agentPath)) {
 						const content = await readFile(agentPath, "utf-8");
 						parts.push(`# AGENT PERSONA: ${pearl.assignee.toUpperCase()}
@@ -118,24 +121,17 @@ export class BuiltinProvider implements InstructionProvider {
 		if (BuiltinProvider.WORKER_TYPE_ROLES.includes(ctx.role)) {
 			parts.push(`## Worker Base Protocol
 
-### Skills-First Workflow
-Before reasoning from scratch, you MUST leverage the company's specialized skills library:
-- **Discovery**: Use \`skills:list_skills\` to see available methodologies.
-- **Utilization**: Use \`skills:get_skill\` to read the instructions for a relevant skill and follow them.
-
-### Memory Retrieval
-If no skill exists, use the QMD system:
-- \`qmd:search\` for keyword lookup in \`memories/\` or \`docs/\`.
-- \`qmd:vector_search\` for conceptual / semantic search.
-- \`qmd:deep_search\` for highest quality historical context.
+### Skills & Codebase Intelligence
+Before reasoning from scratch, leverage available project tools:
+- **Skills**: Use \`skills:list_skills\` and \`skills:get_skill\` to load domain-specific methodologies.
+- **CodeSmart**: Use \`codesmart:*\` tools to inspect codebase structure, patterns, and change impact.
 
 ### Persistence & Git
 - Every successful task must result in an atomic Git commit.
 - Use descriptive messages: \`feat(role): summary [pearlId]\`.
 
-### Escalation & Delegation
-- You are NOT authorized to call \`escalate_to_human\` directly.
-- Delegate to a C-level role (\`ceo\`, \`cto\`, or \`cfo\`) via \`delegate_task\` if human input is required.`);
+### Escalation & Human Decisions
+- When blocked by an ambiguous product, design, or security decision, request human input via \`ask_decision\` (or delegate via \`delegate_task\` if sub-work is needed).`);
 		}
 
 		if (ctx.role === "gatekeeper") {
@@ -155,8 +151,9 @@ export class RoleProvider implements InstructionProvider {
 	priority = 20;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
+		const root = ctx.workspacePath || process.cwd();
 		const path = resolve(
-			process.cwd(),
+			root,
 			`.citadel/instructions/role-${ctx.role}.md`,
 		);
 		if (existsSync(path)) {
@@ -220,7 +217,8 @@ export class TagProvider implements InstructionProvider {
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
 		if (!ctx.labels || ctx.labels.length === 0) return null;
 
-		const baseDir = resolve(process.cwd(), ".citadel/instructions");
+		const root = ctx.workspacePath || process.cwd();
+		const baseDir = resolve(root, ".citadel/instructions");
 		if (!existsSync(baseDir)) return null;
 
 		const results: string[] = [];

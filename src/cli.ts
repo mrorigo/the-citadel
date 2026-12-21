@@ -8,6 +8,7 @@ import { startBridge } from "./bridge/index";
 import { loadConfig } from "./config";
 import { getPearls } from "./core/pearls";
 import { getQueue } from "./core/queue";
+import { DaemonServer } from "./daemon/server";
 import { Conductor } from "./services/conductor";
 import { getWorkflowEngine } from "./services/workflow-engine";
 
@@ -94,7 +95,7 @@ export default {
     },
     pearls: {
         path: '.pearls',
-        binary: 'bd',
+        binary: 'prl',
         autoSync: true,
     },
 };
@@ -193,6 +194,44 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 				await new Promise(() => { });
 			} catch (error) {
 				console.error("Failed to start Conductor:", error);
+				process.exit(1);
+			}
+		});
+
+	program
+		.command("daemon")
+		.description("Start the Citadel Conductor with HTTP + WebSocket Daemon API")
+		.option("-p, --port <port>", "Port to listen on", "4141")
+		.option("-H, --host <host>", "Host to bind to", "127.0.0.1")
+		.option("-t, --token <token>", "Optional bearer token for remote/LAN access")
+		.option("--no-conductor", "Start API server without auto-starting the Conductor loop")
+		.action(async (options) => {
+			try {
+				await loadConfig();
+				const conductor = new Conductor();
+				const daemon = new DaemonServer({
+					conductor,
+					host: options.host,
+					port: Number.parseInt(options.port, 10),
+					token: options.token || process.env.CITADEL_DAEMON_TOKEN,
+				});
+
+				process.on("SIGINT", async () => {
+					console.log("\nReceived SIGINT. Stopping daemon...");
+					daemon.stop();
+					await conductor.stop();
+					process.exit(0);
+				});
+
+				daemon.start();
+				if (options.conductor !== false) {
+					await conductor.start();
+				}
+
+				console.log(`Citadel Daemon running at ${daemon.url} (WS: /ws). Press Ctrl+C to stop.`);
+				await new Promise(() => {});
+			} catch (error) {
+				console.error("Failed to start Citadel Daemon:", error);
 				process.exit(1);
 			}
 		});

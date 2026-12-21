@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { EvaluatorAgent } from "../agents/evaluator";
 import { WorkerAgent } from "../agents/worker";
 import { getConfig } from "../config";
@@ -12,7 +13,26 @@ import { getQueue, type WorkQueue } from "../core/queue";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
 
-export class Conductor {
+export type ConductorEventType =
+	| "conductor:status"
+	| "pearl:updated"
+	| "ticket:queued"
+	| "ticket:started"
+	| "ticket:completed"
+	| "ticket:failed"
+	| "decision:requested"
+	| "decision:resolved"
+	| "runtime:update"
+	| "worktree:provisioned"
+	| "worktree:cleaned";
+
+export interface ConductorEvent {
+	type: ConductorEventType;
+	timestamp: string;
+	[key: string]: unknown;
+}
+
+export class Conductor extends EventEmitter {
 	private isRunning = false;
 	private routerTimer: Timer | null = null;
 	private consecutiveFailures = 0;
@@ -31,6 +51,7 @@ export class Conductor {
 		config?: CitadelConfig,
 		PoolClass: typeof WorkerPool = WorkerPool,
 	) {
+		super();
 		this.pearls = pearls || getPearls();
 		this.queue = queue || getQueue();
 		this.config = config || getConfig();
@@ -68,10 +89,12 @@ export class Conductor {
 							}
 
 							// Ensure the pearl is in progress and assigned to this role
-							await this.pearls.update(ticket.pearl_id, {
+							const updatedPearl = await this.pearls.update(ticket.pearl_id, {
 								status: "in_progress",
 								assignee: role,
 							});
+							this.emitEvent("ticket:started", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
+							this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: updatedPearl });
 
 							logger.info(`[${role}] Instantiating agent for role: ${role}`, { pearlId: ticket.pearl_id });
 
@@ -111,8 +134,16 @@ export class Conductor {
 									// Throwing here instead of completing ensures Hook calls queue.fail()
 									throw new Error(`Agent finished execution but did not submit work (pearl remains 'in_progress').`);
 								}
+								this.emitEvent("ticket:completed", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
+								this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: finalPearl });
 								return result;
 							} catch (error: any) {
+								this.emitEvent("ticket:failed", {
+									ticketId: ticket.id,
+									pearlId: ticket.pearl_id,
+									role,
+									error: error instanceof Error ? error.message : String(error),
+								});
 								if (error instanceof AgentStepLimitReachedError) {
 									logger.error(`[${role}] Agent hit step limit for ${ticket.pearl_id}. Failing for retry.`, error);
 									// Rethrow to let Hook handle queue failure/retry
@@ -246,6 +277,7 @@ export class Conductor {
 		this.gatekeeperPool.start();
 
 		// Start Router Loop
+		this.emitEvent("conductor:status", { running: true });
 		this.routerLoop();
 	}
 
@@ -265,6 +297,38 @@ export class Conductor {
 
 		// Shutdown MCP
 		await getMCPService().shutdown();
+		this.emitEvent("conductor:status", { running: false });
+	}
+
+	public emitEvent(type: ConductorEventType, payload: Record<string, unknown> = {}): void {
+		const event: ConductorEvent = {
+			type,
+			timestamp: new Date().toISOString(),
+			...payload,
+		};
+		this.emit("event", event);
+		this.emit(type, event);
+	}
+
+	public getStatus() {
+		const pools: Record<string, { total: number; busy: number; idle: number }> = {};
+		for (const [role, pool] of this.pools.entries()) {
+			pools[role] = pool.status;
+		}
+		return {
+			running: this.isRunning,
+			consecutiveFailures: this.consecutiveFailures,
+			pools,
+			gatekeeper: this.gatekeeperPool.status,
+		};
+	}
+
+	public getPearlsClient(): PearlsClient {
+		return this.pearls;
+	}
+
+	public getQueueInstance(): WorkQueue {
+		return this.queue;
 	}
 
 	private async validateEnvironment(): Promise<boolean> {
@@ -550,6 +614,11 @@ export class Conductor {
 
 				// Deterministic routing: open -> specific role pool
 				this.queue.enqueue(pearl.id, currentPearl.priority, targetRole);
+				this.emitEvent("ticket:queued", {
+					pearlId: pearl.id,
+					priority: currentPearl.priority,
+					targetRole,
+				});
 			}
 		}
 
@@ -579,6 +648,11 @@ export class Conductor {
 
 				// Deterministic routing: verify -> gatekeeper
 				queue.enqueue(pearl.id, fresh.priority, "gatekeeper");
+				this.emitEvent("ticket:queued", {
+					pearlId: pearl.id,
+					priority: fresh.priority,
+					targetRole: "gatekeeper",
+				});
 			} else {
 				// CLEANUP: Check for Zombie Worker Ticket
 				// If pearl is 'verify' but active ticket is 'worker' (processing or queued), the worker is effectively done/stuck.
