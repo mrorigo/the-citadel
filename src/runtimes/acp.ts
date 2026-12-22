@@ -190,10 +190,25 @@ export class ACPRuntime implements WorkerRuntime {
 						raw: update,
 					});
 				} else if (update.sessionUpdate === "tool_call_update") {
+					const rawUpdate = update as Record<string, any>;
+					const textParts: string[] = [];
+					if (Array.isArray(rawUpdate.content)) {
+						for (const item of rawUpdate.content) {
+							const text = item?.content?.text ?? item?.text;
+							if (typeof text === "string" && text.trim()) textParts.push(text.trim());
+						}
+					}
+					const locPath = Array.isArray(rawUpdate.locations)
+						? rawUpdate.locations[0]?.path
+						: undefined;
+					const summary =
+						textParts.join("\n").slice(0, 500) ||
+						(locPath ? `${update.status || "updated"}: ${locPath}` : update.status || "updated");
 					req.onUpdate?.({
 						kind: "tool_result",
 						toolCallId: update.toolCallId,
 						status: update.status ?? undefined,
+						content: summary,
 						raw: update,
 					});
 				} else if (update.sessionUpdate === "plan") {

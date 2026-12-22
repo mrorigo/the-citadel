@@ -148,6 +148,18 @@ const MCP_TOOLS = [
 		},
 	},
 	{
+		name: "fail_work",
+		description: "Mark a ticket as failed when it cannot be completed, recording the reason.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId", "reason"],
+			properties: {
+				pearlId: { type: "string" },
+				reason: { type: "string" },
+			},
+		},
+	},
+	{
 		name: "approve_ticket",
 		description: "Approve a ticket in verify/review, transitioning it to done.",
 		inputSchema: {
@@ -323,6 +335,21 @@ export class CitadelMcpHandler {
 				await pearls.addComment(pearlId, `Work submitted: ${summary}`);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
 				return { status: "verify", pearl: updated };
+			}
+
+			case "fail_work": {
+				const pearlId = String(args.pearlId);
+				const reason = String(args.reason || "Work failed via MCP");
+				const existing = await pearls.get(pearlId);
+				const labels = Array.from(new Set([...(existing.labels || []), "failed"]));
+				const updated = await pearls.update(pearlId, {
+					status: "done",
+					labels,
+					output: { failed: true, reason },
+				});
+				await pearls.addComment(pearlId, `Work failed: ${reason}`);
+				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+				return { status: "failed", pearl: updated };
 			}
 
 			case "approve_ticket": {

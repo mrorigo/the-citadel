@@ -242,6 +242,24 @@ export class Conductor extends EventEmitter {
 								}
 
 								if (finalPearl.status === "in_progress") {
+									// ACP coding agents often complete their work and exit cleanly without invoking MCP submit_work.
+									// Hand off to Gatekeeper verification instead of crashing into a retry loop.
+									if (runtime.name === "acp" && execResult.status === "completed") {
+										logger.info(
+											`[${role}] ACP worker finished cleanly without explicit submit_work for ${ticket.pearl_id}; auto-submitting to verify.`,
+											{ pearlId: ticket.pearl_id },
+										);
+										const autoSubmitted = await this.pearls.update(ticket.pearl_id, {
+											status: "verify",
+											output: {
+												summary: String(execResult.output || "Completed by ACP worker").slice(0, 2000),
+												auto_submitted: true,
+											},
+										});
+										this.emitEvent("ticket:completed", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
+										this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: autoSubmitted });
+										return execResult.output;
+									}
 									// Agent exited without calling submit_work
 									logger.warn(
 										`[${role}] Agent exited without submitting work for ${ticket.pearl_id}. Force-throwing error to trigger queue retry.`,
