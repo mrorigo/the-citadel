@@ -180,7 +180,11 @@ open → in_progress ⇄ needs_human → verify → review → done
 #### Unblocking `needs_human` Tasks
 When an agent calls `ask_decision`, touches a protected path, or exceeds `maxRejections`, the Pearl pauses in `needs_human` and emits a `decision:requested` WebSocket event. To unblock it:
 
-1. **Via Daemon HTTP API:**
+1. **Via CLI:**
+   ```bash
+   citadel decide <pearl-id> --option approve --message "Proceed with option A"
+   ```
+2. **Via Daemon HTTP API:**
    ```bash
    curl -X POST http://127.0.0.1:4141/api/pearls/<pearl-id>/decision \
      -H "Content-Type: application/json" \
@@ -343,9 +347,14 @@ When `citadel daemon` is running on `:4141`:
 
 | Command | Description |
 | --- | --- |
-| `citadel init` | Initialize `.citadel/config.json`, `AGENTS.md`, `hello_world.toml`, and `.pearls/`. |
+| `citadel init` | Initialize `.citadel/config.json` (auto-detecting local agents/Ollama), `AGENTS.md`, `hello_world.toml`, and `.pearls/`. |
+| `citadel doctor` | Run preflight checks for Git, `prl`, `.citadel/config.json`, ACP CLIs, Ollama, and `gh auth`. |
 | `citadel daemon [opts]` | Start HTTP + WebSocket + MCP daemon (`-p`, `-H`, `-t`, `-s`, `--no-conductor`). |
 | `citadel create <title> -f <formula> -v k=v` | Instantiate a formula into a Molecule. |
+| `citadel watch [pearlId]` | Stream live FSM transitions, agent updates, and `needs_human` alerts from the daemon. |
+| `citadel decide <pearlId> [-o <opt>] [-m <msg>]` | Resolve a `needs_human` decision and resume the Pearl. |
+| `citadel formula list` | List all discovered formulas across project, user, and built-in layers. |
+| `citadel formula validate [name]` | Validate formula DAGs (step references, cycles, and configured roles). |
 | `citadel start` | Run the headless Conductor loop without HTTP. |
 | `citadel bridge` | Launch the Ink terminal dashboard. |
 | `citadel queue [-s <status>] [-j]` | List work-queue tickets (`queued`, `processing`, `completed`, `failed`). |

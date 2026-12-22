@@ -6,11 +6,14 @@ import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { startBridge } from "./bridge/index";
 import { loadConfig } from "./config";
+import { getFormulaRegistry } from "./core/formula";
+import { validateFormula } from "./core/formula-validator";
 import { getPearls } from "./core/pearls";
 import { ProjectRegistry } from "./core/projects";
 import { getQueue } from "./core/queue";
 import { DaemonServer } from "./daemon/server";
 import { Conductor } from "./services/conductor";
+import { detectBestStarterConfig, runDoctor } from "./services/doctor";
 import { GitHubWatcher } from "./services/github-watcher";
 import { getWorkflowEngine } from "./services/workflow-engine";
 import { WorktreeManager } from "./services/worktree-manager";
@@ -55,41 +58,9 @@ export function runCLI() {
 					await access(configPath);
 					console.log("ℹ️  .citadel/config.json already exists");
 				} catch {
-					const configTemplate = JSON.stringify(
-						{
-							env: "development",
-							providers: {
-								ollama: {
-									baseURL: "http://127.0.0.1:11434/v1",
-									apiKey: "ollama",
-								},
-							},
-							agents: {
-								worker: {
-									provider: "ollama",
-									model: "llama3:8b",
-									minWorkers: 1,
-									maxWorkers: 5,
-									maxRetries: 3,
-								},
-								gatekeeper: {
-									provider: "ollama",
-									model: "llama3:8b",
-									minWorkers: 1,
-									maxWorkers: 5,
-								},
-							},
-							pearls: {
-								path: ".pearls",
-								binary: "prl",
-								autoSync: true,
-							},
-						},
-						null,
-						2,
-					);
-					await writeFile(configPath, `${configTemplate}\n`);
-					console.log("✅ Created .citadel/config.json (Ollama default)");
+					const starter = await detectBestStarterConfig();
+					await writeFile(configPath, `${JSON.stringify(starter.config, null, 2)}\n`);
+					console.log(`✅ Created .citadel/config.json (${starter.summary})`);
 				}
 
 				// 3. Scaffold AGENTS.md
@@ -444,6 +415,166 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 				console.error("Failed to instantiate formula:", err.message);
 				process.exit(1);
 			}
+		});
+
+	// --- Doctor Command ---
+	program
+		.command("doctor")
+		.description("Check environment, config, agent CLIs, and prerequisites")
+		.action(async () => {
+			const report = await runDoctor(process.cwd());
+			const icon = { ok: "✅", warn: "⚠️ ", fail: "❌" } as const;
+			for (const check of report.checks) {
+				console.log(`${icon[check.status]} ${check.name}: ${check.detail}`);
+				if (check.fix) {
+					console.log(`   → Fix: ${check.fix}`);
+				}
+			}
+			if (!report.ok) {
+				process.exit(1);
+			}
+		});
+
+	// --- Watch Command ---
+	program
+		.command("watch [pearlId]")
+		.description("Stream live FSM and agent events from a running Citadel daemon")
+		.option("-u, --url <url>", "Daemon WebSocket URL", "ws://127.0.0.1:4141/ws")
+		.option("-t, --token <token>", "Bearer token for daemon authentication")
+		.action(async (pearlId: string | undefined, options: { url: string; token?: string }) => {
+			const wsUrl = new URL(options.url);
+			if (options.token) wsUrl.searchParams.set("token", options.token);
+
+			console.log(`👀 Watching ${wsUrl.origin}${wsUrl.pathname}${pearlId ? ` (filter: ${pearlId})` : ""}...`);
+			const ws = new WebSocket(wsUrl.toString());
+
+			ws.onmessage = (event) => {
+				try {
+					const msg = JSON.parse(String(event.data)) as Record<string, any>;
+					const msgPearlId = msg.pearlId || msg.pearl?.id;
+					if (pearlId && msgPearlId && msgPearlId !== pearlId) return;
+					const ts = new Date().toLocaleTimeString();
+					if (msg.type === "pearl:updated") {
+						console.log(`[${ts}] pearl:updated ${msgPearlId} → ${msg.pearl?.status ?? "?"}`);
+					} else if (msg.type === "ticket:queued" || msg.type === "ticket:started") {
+						console.log(`[${ts}] ${msg.type} ${msgPearlId} (role: ${msg.targetRole || msg.role || "?"})`);
+					} else if (msg.type === "decision:requested") {
+						console.log(`[${ts}] ⚠️  decision:requested ${msgPearlId}: ${msg.question || msg.reason || "needs_human"}`);
+					} else if (msg.type === "runtime:update" && msg.message) {
+						console.log(`[${ts}] [${msgPearlId || "agent"}] ${String(msg.message).slice(0, 160)}`);
+					} else if (msg.type && msg.type !== "conductor:status") {
+						console.log(`[${ts}] ${msg.type} ${msgPearlId || ""}`.trim());
+					}
+				} catch {
+					// Ignore non-JSON frames
+				}
+			};
+			ws.onerror = () => {
+				console.error(`Failed to connect to ${options.url}. Is 'citadel daemon' running?`);
+				process.exit(1);
+			};
+			ws.onclose = () => {
+				process.exit(0);
+			};
+			process.on("SIGINT", () => {
+				ws.close();
+				process.exit(0);
+			});
+			await new Promise(() => {});
+		});
+
+	// --- Decide Command ---
+	program
+		.command("decide <pearlId>")
+		.description("Resolve a needs_human decision on a Pearl and resume it")
+		.option("-o, --option <id>", "Selected option ID (e.g. approve)")
+		.option("-m, --message <text>", "Decision note or instructions")
+		.option("--record-adr", "Record this decision as an ADR in .citadel/brain/decisions/")
+		.option("-u, --url <url>", "Daemon HTTP URL", "http://127.0.0.1:4141")
+		.option("-t, --token <token>", "Bearer token for daemon authentication")
+		.action(async (pearlId: string, options: { option?: string; message?: string; recordAdr?: boolean; url: string; token?: string }) => {
+			const endpoint = `${options.url.replace(/\/+$/, "")}/api/pearls/${encodeURIComponent(pearlId)}/decision`;
+			const headers: Record<string, string> = { "Content-Type": "application/json" };
+			if (options.token) headers.Authorization = `Bearer ${options.token}`;
+
+			const res = await fetch(endpoint, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					optionId: options.option,
+					freeText: options.message,
+					recordAdr: Boolean(options.recordAdr),
+				}),
+			});
+			if (!res.ok) {
+				console.error(`Failed (${res.status}): ${await res.text()}`);
+				process.exit(1);
+			}
+			console.log(`✅ Decision recorded for ${pearlId}; status moved back to open.`);
+		});
+
+	// --- Formula Command Group ---
+	const formulaCmd = program
+		.command("formula")
+		.description("List and validate workflow formulas");
+
+	formulaCmd
+		.command("list")
+		.description("List all discovered formulas across project, user, and built-in layers")
+		.action(async () => {
+			const registry = getFormulaRegistry();
+			await registry.loadAll();
+			const formulas = registry.list();
+			if (formulas.length === 0) {
+				console.log("No formulas found.");
+				return;
+			}
+			console.table(
+				formulas.map((f) => ({
+					formula: f.formula,
+					steps: f.steps.length,
+					isolation: f.isolation || "none",
+					description: f.description,
+				})),
+			);
+		});
+
+	formulaCmd
+		.command("validate [name]")
+		.description("Validate formula DAGs (step refs, cycles, and agent/verifier roles)")
+		.action(async (name?: string) => {
+			const registry = getFormulaRegistry();
+			await registry.loadAll();
+			let configuredRoles: Set<string> | undefined;
+			try {
+				const cfg = await loadConfig();
+				configuredRoles = new Set(Object.keys(cfg.agents || {}));
+			} catch {
+				// Config optional for standalone formula validation
+			}
+
+			const targets = name ? [registry.get(name)].filter(Boolean) : registry.list();
+			if (targets.length === 0) {
+				console.error(name ? `Formula '${name}' not found.` : "No formulas found.");
+				process.exit(1);
+			}
+
+			let hasErrors = false;
+			for (const formula of targets) {
+				if (!formula) continue;
+				const result = validateFormula(formula, configuredRoles);
+				if (result.valid && result.issues.length === 0) {
+					console.log(`✅ ${result.formula} (${formula.steps.length} steps)`);
+				} else {
+					const icon = result.valid ? "⚠️ " : "❌";
+					console.log(`${icon} ${result.formula}`);
+					for (const issue of result.issues) {
+						console.log(`   [${issue.severity}] ${issue.message}`);
+					}
+					if (!result.valid) hasErrors = true;
+				}
+			}
+			if (hasErrors) process.exit(1);
 		});
 
 	if (import.meta.main) {

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-22
+
+### Added
+- **Dynamic Agent Roles & Specialized Verifiers**: Added `kind` (`"worker" | "gatekeeper"`) and `readOnly` (`boolean`) to `agents.<role>` in `.citadel/config.json`, plus `verifier` on formula steps (`context.verifier`). `Conductor` now spawns, routes, and scales dedicated pools for every configured gatekeeper role, and `readOnly` worker roles omit write/edit/shell tools.
+- **Developer Comfort CLI**:
+  - `citadel doctor`: Preflight checks for Git, `prl`, `.citadel/config.json` (including unresolved `${ENV_VAR}` placeholders), local ACP CLIs, Ollama reachability, and `gh auth`.
+  - **Smart `citadel init`**: Auto-detects local ACP CLIs, API keys, or Ollama models to scaffold a ready-to-run `.citadel/config.json`.
+  - `citadel watch [pearlId]`: Live WebSocket stream of FSM transitions, agent updates, and `needs_human` alerts.
+  - `citadel decide <pearlId>`: Resolve `needs_human` decisions directly from the CLI.
+  - `citadel formula list` & `citadel formula validate [name]`: Validate formula DAGs for duplicate step IDs, broken `needs`/`on_failure` refs, dependency cycles, and unconfigured roles.
+- **Documentation**: Expanded `wiki/USER-GUIDE.md` with `GitHubWatcher`, `needs_human` decisions, role/tag instructions, `AGENTS.md` frontmatter, ACP presets, multi-workspace management, and custom roles.
+
+### Fixed
+- **Zombie Ticket Cleanup**: Generalized `verify` zombie-ticket detection in `Conductor` to clean up stuck tickets from any non-gatekeeper worker role, not just `"worker"`.
+
 ## [0.13.0] - 2026-12-22
 
 ### Added
