@@ -1,7 +1,7 @@
 
 import { describe, it, expect, mock, beforeEach, afterAll } from 'bun:test';
 import { EvaluatorAgent } from '../../src/agents/evaluator';
-import { loadConfig } from '../../src/config';
+import { loadConfig, resetConfig } from '../../src/config';
 import { setPearlsInstance, type PearlsClient } from '../../src/core/pearls';
 import { clearGlobalSingleton } from '../../src/core/registry';
 
@@ -19,10 +19,12 @@ describe('EvaluatorAgent Tool Schema', () => {
 
     afterAll(() => {
         clearGlobalSingleton('pearls_client');
+        resetConfig();
         mock.restore();
     });
 
     beforeEach(async () => {
+        resetConfig();
         await loadConfig();
         setPearlsInstance(mockPearls);
         agent = new EvaluatorAgent();

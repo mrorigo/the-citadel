@@ -3,7 +3,7 @@ import { describe, it, expect, mock, beforeEach, afterEach } from 'bun:test';
 import { WorkerAgent } from '../../src/agents/worker';
 import { setProjectContextInstance } from '../../src/services/project-context';
 import { setGlobalSingleton } from '../../src/core/registry';
-import { CONFIG_KEY } from '../../src/config';
+import { CONFIG_KEY, resetConfig } from '../../src/config';
 
 // Mock Project Context
 const mockResolveContext = mock(async () => ({
@@ -65,6 +65,7 @@ describe('Filesystem Tool Filtering', () => {
     });
 
     afterEach(() => {
+        resetConfig();
         mock.restore();
     });
 
