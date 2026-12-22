@@ -5,6 +5,7 @@ import { getPearls, type PearlsClient } from "../core/pearls";
 import { logger } from "../core/logger";
 import { getQueue } from "../core/queue";
 import { getConfig } from "../config";
+import { isGatekeeperRole } from "../config/schema";
 
 export const createSubmitWorkTool = (
     _context: AgentContext,
@@ -176,11 +177,13 @@ export const createReportProgressTool = (_context: AgentContext, pearls?: Pearls
 
 
 export const createDelegateTaskTool = (_context: AgentContext, pearls?: PearlsClient) => {
-    let roles: string[] = ["worker", "author", "editor", "research"];
+    let roles: string[] = ["worker"];
     try {
         const config = getConfig();
         if (config.agents) {
-            roles = Object.keys(config.agents).filter((r) => r !== "gatekeeper");
+            roles = Object.keys(config.agents).filter(
+                (r) => !isGatekeeperRole(r, config.agents[r]),
+            );
         }
     } catch {
         // Fallback if config not loaded

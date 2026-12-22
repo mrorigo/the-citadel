@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getConfig } from "../config";
+import { isGatekeeperRole } from "../config/schema";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 const BUNDLED_INSTRUCTIONS_DIR = resolve(MODULE_DIR, "../../.citadel/instructions");
@@ -141,36 +143,17 @@ export class BuiltinProvider implements InstructionProvider {
 	name = "builtin";
 	priority = 15;
 
-	// Roles that derive from the worker base protocol
-	private static readonly WORKER_TYPE_ROLES = [
-		"worker",
-		"software_developer",
-		"qa",
-		"product",
-		"research",
-	];
-
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
 		const parts: string[] = [];
 
-		// --- Worker Base Protocol (all worker-type roles) ---
-		if (BuiltinProvider.WORKER_TYPE_ROLES.includes(ctx.role)) {
-			parts.push(`## Worker Base Protocol
-
-### Skills & Codebase Exploration
-Before reasoning from scratch, leverage available project tools:
-- **Skills**: Use \`skills:list_skills\` and \`skills:get_skill\` to load domain-specific methodologies.
-- **Codebase**: Inspect existing patterns, symbols, and tests before making changes.
-
-### Persistence & Git
-- Every successful task must result in an atomic Git commit.
-- Use descriptive messages: \`feat(role): summary [pearlId]\`.
-
-### Escalation & Human Decisions
-- When blocked by an ambiguous product, design, or security decision, request human input via \`ask_decision\` (or delegate via \`delegate_task\` if sub-work is needed).`);
+		let roleCfg: { kind?: "worker" | "gatekeeper"; readOnly?: boolean } | undefined;
+		try {
+			roleCfg = getConfig().agents?.[ctx.role];
+		} catch {
+			// Config may not be loaded in isolated unit tests
 		}
 
-		if (ctx.role === "gatekeeper") {
+		if (isGatekeeperRole(ctx.role, roleCfg)) {
 			parts.push(`## Verification Mode: FAIL-FAST
 You are the Gatekeeper (Evaluator). Your purpose is to verify that the work meets the requirements and acceptance tests defined in the task.
 
@@ -179,6 +162,23 @@ If you detect that core requirements or acceptance tests are unfulfilled (e.g., 
 
 ### Integrity Verification
 Before approving, you must explicitly search for evidence that the work has been properly persisted according to the task instructions.`);
+		} else if (ctx.role !== "router") {
+			const persistenceBlock = roleCfg?.readOnly
+				? `### Read-Only Mode
+- This role is read-only. Do not attempt to modify files or run shell commands; deliver your analysis or plan via \`submit_work\`.`
+				: `### Persistence & Git
+- Every successful task must result in an atomic Git commit.
+- Use descriptive messages: \`feat(role): summary [pearlId]\`.`;
+
+			parts.push(`## Worker Base Protocol
+
+### Codebase Exploration
+Before reasoning from scratch, inspect existing patterns, symbols, and tests before making changes.
+
+${persistenceBlock}
+
+### Escalation & Human Decisions
+- When blocked by an ambiguous product, design, or security decision, request human input via \`ask_decision\` (or delegate via \`delegate_task\` if sub-work is needed).`);
 		}
 
 		return parts.length > 0 ? parts.join("\n\n") : null;
