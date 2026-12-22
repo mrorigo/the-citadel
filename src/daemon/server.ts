@@ -111,6 +111,7 @@ export class DaemonServer {
 					this.broadcastRaw(event);
 				},
 			});
+		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
 		if (options.activeProjectId !== undefined) {
@@ -189,6 +190,7 @@ export class DaemonServer {
 				worktrees,
 			);
 			conductor.setSelfMcpUrl(`${this.url}/mcp`, this.token);
+			conductor.setRunnerHub(this.runnerHub, () => this.url);
 			bundle = {
 				conductor,
 				pearls,
@@ -204,6 +206,7 @@ export class DaemonServer {
 			this.conductor.off("event", this.eventListener);
 		}
 		this.conductor = bundle.conductor;
+		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
 		this.pearls = bundle.pearls;
 		this.queue = bundle.queue;
 		this.workflowEngine = bundle.workflowEngine;

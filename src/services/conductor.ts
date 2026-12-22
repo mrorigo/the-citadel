@@ -12,6 +12,7 @@ import { logger } from "../core/logger";
 import { WorkerPool } from "../core/pool";
 import { getQueue, type WorkQueue } from "../core/queue";
 import { RuntimeRegistry, type RuntimeMcpServerConfig, type RuntimeOverride } from "../runtimes";
+import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
 import type { WorktreeManager } from "./worktree-manager";
@@ -373,7 +374,11 @@ export class Conductor extends EventEmitter {
 										: "",
 								].filter(Boolean).join("\n");
 
-								if (gkCfg?.runtime === "acp" || gkCfg?.runtime === "docker-sandbox") {
+								if (
+									gkCfg?.runtime === "acp" ||
+									gkCfg?.runtime === "docker-sandbox" ||
+									gkCfg?.runtime === "remote"
+								) {
 									const runtime = this.runtimes.resolve(gkRole, this.config, this.pearls);
 									const moleculeId = pearl.parent || pearl.id;
 									const wt = this.worktrees?.get(moleculeId);
@@ -552,6 +557,10 @@ export class Conductor extends EventEmitter {
 
 	public getSelfMcpServer(): RuntimeMcpServerConfig | undefined {
 		return this.selfMcpServer;
+	}
+
+	public setRunnerHub(runnerHub: RunnerHub, getDaemonUrl: () => string): void {
+		this.runtimes.setRunnerHub(runnerHub, getDaemonUrl);
 	}
 
 	private async validateEnvironment(): Promise<boolean> {
