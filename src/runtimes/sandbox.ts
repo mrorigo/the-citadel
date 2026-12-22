@@ -20,7 +20,7 @@ export function buildDockerSandboxArgs(
 	workspacePath: string,
 	options: DockerSandboxOptions = {},
 ): string[] {
-	const image = options.image || "sisyphus-prime:latest";
+	const image = options.image || "citadel-sandbox:latest";
 	const inner = options.command
 		? { command: options.command, args: options.args || [] }
 		: ACP_PRESETS[options.preset || "claude-code"];

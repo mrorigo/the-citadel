@@ -17,7 +17,7 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
 	autoMerge: false,
 	requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
 	defaultSandboxForLightsOut: true,
-	sandboxImage: "sisyphus-prime:latest",
+	sandboxImage: "citadel-sandbox:latest",
 	maxFilesChanged: 25,
 	maxLinesChanged: 1000,
 	maxRejections: 2,

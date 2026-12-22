@@ -28,7 +28,7 @@ export class ProjectRegistry {
 	private registryPath: string;
 
 	constructor(registryPath?: string) {
-		this.registryPath = registryPath || join(homedir(), ".sisyphus", "projects.json");
+		this.registryPath = registryPath || join(homedir(), ".citadel", "projects.json");
 	}
 
 	private readState(): RegistryFile {

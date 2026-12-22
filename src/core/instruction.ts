@@ -10,8 +10,8 @@ const BUNDLED_INSTRUCTIONS_DIR = resolve(MODULE_DIR, "../../.citadel/instruction
 /**
  * Resolves an instruction markdown file in layered priority order:
  * 1. Project override:  <workspacePath>/.citadel/instructions/<filename>
- * 2. User-global:       $SISYPHUS_INSTRUCTIONS_DIR or ~/.sisyphus/instructions/<filename>
- * 3. Built-in default:  $SISYPHUS_DEFAULT_INSTRUCTIONS_DIR or bundled .citadel/instructions/<filename>
+ * 2. User-global:       $CITADEL_INSTRUCTIONS_DIR or ~/.citadel/instructions/<filename>
+ * 3. Built-in default:  $CITADEL_DEFAULT_INSTRUCTIONS_DIR or bundled .citadel/instructions/<filename>
  */
 export function resolveInstructionFile(
 	filename: string,
@@ -19,9 +19,9 @@ export function resolveInstructionFile(
 ): string | null {
 	const root = workspacePath || process.cwd();
 	const userGlobalDir =
-		process.env.SISYPHUS_INSTRUCTIONS_DIR || join(homedir(), ".sisyphus", "instructions");
+		process.env.CITADEL_INSTRUCTIONS_DIR || join(homedir(), ".citadel", "instructions");
 	const defaultDir =
-		process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR || BUNDLED_INSTRUCTIONS_DIR;
+		process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR || BUNDLED_INSTRUCTIONS_DIR;
 
 	const candidates = [
 		resolve(root, ".citadel/instructions", filename),
@@ -187,7 +187,7 @@ Before approving, you must explicitly search for evidence that the work has been
 
 /**
  * Loads role-specific instructions using layered resolution:
- * project (.citadel/instructions/) -> user (~/.sisyphus/instructions/) -> built-in defaults.
+ * project (.citadel/instructions/) -> user (~/.citadel/instructions/) -> built-in defaults.
  */
 export class RoleProvider implements InstructionProvider {
 	name = "role";
@@ -207,7 +207,7 @@ export class RoleProvider implements InstructionProvider {
 }
 
 /**
- * Loads scoped project memory (Concepts & Decisions) from .sisyphus/brain/
+ * Loads scoped project memory (Concepts & Decisions) from .citadel/brain/
  */
 export class BrainProvider implements InstructionProvider {
 	name = "brain";
@@ -215,7 +215,7 @@ export class BrainProvider implements InstructionProvider {
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
 		const root = ctx.workspacePath || process.cwd();
-		const brainDir = resolve(root, ".sisyphus/brain");
+		const brainDir = resolve(root, ".citadel/brain");
 		if (!existsSync(brainDir)) return null;
 
 		const brain = new BrainIndex(root);
@@ -289,7 +289,7 @@ export class FormulaProvider implements InstructionProvider {
 
 /**
  * Loads instructions based on tags (labels) like tag-git.md using layered resolution:
- * project (.citadel/instructions/) -> user (~/.sisyphus/instructions/) -> built-in defaults.
+ * project (.citadel/instructions/) -> user (~/.citadel/instructions/) -> built-in defaults.
  */
 export class TagProvider implements InstructionProvider {
 	name = "tag";

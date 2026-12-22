@@ -6,7 +6,7 @@ import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
 import { AskDecisionInputSchema, requestHumanDecision } from "../tools/decision";
 
-export interface SisyphusMcpDeps {
+export interface CitadelMcpDeps {
 	conductor: Conductor;
 	pearls: PearlsClient;
 	workflowEngine: WorkflowEngine;
@@ -22,7 +22,7 @@ interface JsonRpcRequest {
 const MCP_TOOLS = [
 	{
 		name: "list_tickets",
-		description: "List tickets (Pearls) on the Sisyphus board, optionally filtered by status.",
+		description: "List tickets (Pearls) on the Citadel board, optionally filtered by status.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -188,10 +188,10 @@ const MCP_TOOLS = [
 	},
 ];
 
-export class SisyphusMcpHandler {
-	private deps: SisyphusMcpDeps;
+export class CitadelMcpHandler {
+	private deps: CitadelMcpDeps;
 
-	constructor(deps: SisyphusMcpDeps) {
+	constructor(deps: CitadelMcpDeps) {
 		this.deps = deps;
 	}
 
@@ -209,7 +209,7 @@ export class SisyphusMcpHandler {
 				case "initialize":
 					return this.ok(rpc.id, {
 						protocolVersion: "2025-03-26",
-						serverInfo: { name: "sisyphus-citadel", version: "0.13.0" },
+						serverInfo: { name: "citadel", version: "0.13.0" },
 						capabilities: { tools: {} },
 					});
 
@@ -233,7 +233,7 @@ export class SisyphusMcpHandler {
 			}
 		} catch (error: unknown) {
 			const msg = error instanceof Error ? error.message : String(error);
-			logger.error(`[SisyphusMCP] Error handling ${rpc.method}:`, error);
+			logger.error(`[CitadelMCP] Error handling ${rpc.method}:`, error);
 			return this.err(rpc.id, -32000, msg);
 		}
 	}

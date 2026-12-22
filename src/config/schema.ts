@@ -83,7 +83,7 @@ export const ConfigSchema = z.object({
 				.array(z.string())
 				.default(["**/auth/**", "**/billing/**", "**/migrations/**"]),
 			defaultSandboxForLightsOut: z.boolean().default(true),
-			sandboxImage: z.string().default("sisyphus-prime:latest"),
+			sandboxImage: z.string().default("citadel-sandbox:latest"),
 			maxFilesChanged: z.number().int().positive().default(25),
 			maxLinesChanged: z.number().int().positive().default(1000),
 			maxRejections: z.number().int().min(1).default(2),

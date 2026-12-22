@@ -70,7 +70,7 @@ export class BrainIndex {
 
 	constructor(rootDir?: string, dbPath?: string) {
 		this.rootDir = resolve(rootDir || process.cwd());
-		this.brainDir = join(this.rootDir, ".sisyphus", "brain");
+		this.brainDir = join(this.rootDir, ".citadel", "brain");
 		const finalDbPath = dbPath || ":memory:";
 		this.db = new Database(finalDbPath);
 		this.initSchema();

@@ -16,7 +16,7 @@ import { Conductor, type ConductorEvent } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
-import { SisyphusMcpHandler } from "./mcp-server";
+import { CitadelMcpHandler } from "./mcp-server";
 
 export interface ProjectContextBundle {
 	conductor: Conductor;
@@ -61,7 +61,7 @@ export class DaemonServer {
 	private projectRegistry: ProjectRegistry;
 	private activeProjectId: string | null;
 	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
-	private mcpHandler: SisyphusMcpHandler;
+	private mcpHandler: CitadelMcpHandler;
 	private host: string;
 	private port: number;
 	private token?: string;
@@ -98,7 +98,7 @@ export class DaemonServer {
 		} else {
 			this.activeProjectId = null;
 		}
-		this.mcpHandler = new SisyphusMcpHandler({
+		this.mcpHandler = new CitadelMcpHandler({
 			conductor: this.conductor,
 			pearls: this.pearls,
 			workflowEngine: this.workflowEngine,
@@ -242,7 +242,7 @@ export class DaemonServer {
 		this.formulasDir = bundle.formulasDir;
 		this.brainRootDir = bundle.brainRootDir;
 		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
-		this.mcpHandler = new SisyphusMcpHandler({
+		this.mcpHandler = new CitadelMcpHandler({
 			conductor: this.conductor,
 			pearls: this.pearls,
 			workflowEngine: this.workflowEngine,
@@ -357,7 +357,7 @@ export class DaemonServer {
 				if (!project) {
 					return this.json({ error: `Project not found: ${id}` }, 404);
 				}
-				const bootstrapScript = process.env.SISYPHUS_BOOTSTRAP_SCRIPT;
+				const bootstrapScript = process.env.CITADEL_BOOTSTRAP_SCRIPT;
 				if (bootstrapScript && existsSync(bootstrapScript)) {
 					const res = spawnSync("bash", [bootstrapScript, project.path, "none"], {
 						encoding: "utf-8",

@@ -35,7 +35,7 @@ export class WorktreeManager {
 	constructor(options: WorktreeManagerOptions = {}) {
 		this.repoRoot = resolve(options.repoRoot || process.cwd());
 		this.worktreesRoot = resolve(
-			options.worktreesRoot || join(dirname(this.repoRoot), ".sisyphus-worktrees"),
+			options.worktreesRoot || join(dirname(this.repoRoot), ".citadel-worktrees"),
 		);
 		const dbPath = options.dbPath || join(this.repoRoot, ".citadel", "worktrees.sqlite");
 		mkdirSync(dirname(dbPath), { recursive: true });
@@ -114,7 +114,7 @@ export class WorktreeManager {
 		const shortId = this.sanitizeSlug(moleculeId).slice(-8);
 		const dirName = `${repoName}-${safeSlug}-${shortId}`;
 		const worktreePath = join(this.worktreesRoot, dirName);
-		const branch = `sisyphus/${safeSlug}-${shortId}`;
+		const branch = `citadel/${safeSlug}-${shortId}`;
 		const baseRef = options.baseRef || "HEAD";
 		const port = this.allocatePort();
 
@@ -144,7 +144,7 @@ export class WorktreeManager {
 		// Write per-worktree environment metadata
 		writeFileSync(
 			join(worktreePath, ".env.worktree"),
-			`PORT=${port}\nSISYPHUS_MOLECULE_ID=${moleculeId}\nSISYPHUS_BRANCH=${branch}\n`,
+			`PORT=${port}\nCITADEL_MOLECULE_ID=${moleculeId}\nCITADEL_BRANCH=${branch}\n`,
 			"utf-8",
 		);
 

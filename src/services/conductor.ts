@@ -446,7 +446,7 @@ export class Conductor extends EventEmitter {
 
 	public setSelfMcpUrl(url: string, token?: string): void {
 		this.selfMcpServer = {
-			name: "sisyphus",
+			name: "citadel",
 			url,
 			headers: token ? { Authorization: `Bearer ${token}` } : undefined,
 		};

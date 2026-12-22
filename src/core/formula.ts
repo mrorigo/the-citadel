@@ -64,11 +64,11 @@ export class FormulaRegistry {
 	 */
 	public getSearchLayers(): Array<{ dir: string; source: "builtin" | "user" | "project" }> {
 		const layers: Array<{ dir: string; source: "builtin" | "user" | "project" }> = [];
-		const defaultDir = process.env.SISYPHUS_DEFAULT_FORMULAS_DIR;
+		const defaultDir = process.env.CITADEL_DEFAULT_FORMULAS_DIR;
 		if (defaultDir && existsSync(defaultDir)) {
 			layers.push({ dir: resolve(defaultDir), source: "builtin" });
 		}
-		const userDir = join(homedir(), ".sisyphus", "formulas");
+		const userDir = join(homedir(), ".citadel", "formulas");
 		if (existsSync(userDir)) {
 			layers.push({ dir: resolve(userDir), source: "user" });
 		}

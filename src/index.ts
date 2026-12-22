@@ -2,7 +2,7 @@ export { loadConfig, setConfig, getConfig } from "./config";
 export { getQueue } from "./core/queue";
 export { Conductor, type ConductorEvent, type ConductorEventType } from "./services/conductor";
 export { DaemonServer, startDaemon, type DaemonServerOptions } from "./daemon/server";
-export { SisyphusMcpHandler } from "./daemon/mcp-server";
+export { CitadelMcpHandler } from "./daemon/mcp-server";
 export { WorktreeManager, type WorktreeRecord } from "./services/worktree-manager";
 export { GitHubWatcher, type PrStatusSnapshot } from "./services/github-watcher";
 export {
