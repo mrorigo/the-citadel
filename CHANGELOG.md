@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-22
+
+### Added
+- **ACP Gatekeeper Runtime**: Gatekeeper pools now honor `runtime: "acp"` (and `"docker-sandbox"`), enabling full-BYOS workflows (e.g. Codex / Claude Code / OpenCode) for both workers and verifiers with zero direct API keys required.
+- **MCP Completion & Verification Tools**: Added `fail_work`, `approve_work`, and `reject_work` (with `maxRejections` → `needs_human` escalation) to the built-in `/mcp` server.
+- **Concise ACP Telemetry**: Formatted `config_option_update`, `usage_update`, `session_info_update`, and `plan` frames into concise one-line progress updates instead of raw JSON payloads.
+
+### Fixed
+- **MCP Streamable HTTP Compliance (`2025-03-26`)**: `/mcp` now returns `Mcp-Session-Id` on `initialize`, `202 Accepted` on JSON-RPC notifications, `405` on `GET`, and `204` on `DELETE`, enabling strict `@modelcontextprotocol/sdk` clients (such as OpenCode) to load Citadel's full tool manifest.
+- **Codex Worktree Sandbox Mode**: `ACPRuntime` now sets `codex-acp` session mode by role capability (`read-only` for `readOnly` roles, `agent-full-access` for writable roles) so `git commit` works cleanly inside Git worktrees.
+- **Hook Settlement & Gatekeeper Events**: Added `Hook.onSettled` so `ticket:completed` / `ticket:failed` emit strictly *after* SQLite queue updates commit, added Gatekeeper `ticket:started` / `pearl:updated` events, and prevented infinite `evaluator-error` spin loops.
+- **MCP `submit_work` Race Guard**: Allowed `submit_work` to step `open → in_progress → verify` when a reset/recovery race moved status back to `open`.
+- **Codebase Complexity & Dynamic Roles**: Refactored `CoreAgent.run`, `DaemonServer.handleApi` (split into `src/daemon/routes/`), `Conductor.cycleRouter`, and `jsonSchemaToZod` so every file in `src/` is under 500 complexity and zero functions exceed 100; replaced hardcoded role lists in `BuiltinProvider` and `delegate_task` with `isGatekeeperRole()`.
+
 ## [0.14.0] - 2026-12-22
 
 ### Added
