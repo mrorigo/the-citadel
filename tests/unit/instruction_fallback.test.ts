@@ -9,8 +9,8 @@ describe("Layered Instruction Fallback (Project > User > Built-in Default)", () 
 	let projectDir: string;
 	let userDir: string;
 	let defaultDir: string;
-	const origUserEnv = process.env.SISYPHUS_INSTRUCTIONS_DIR;
-	const origDefaultEnv = process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR;
+	const origUserEnv = process.env.CITADEL_INSTRUCTIONS_DIR;
+	const origDefaultEnv = process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR;
 
 	beforeEach(() => {
 		tempRoot = mkdtempSync(join(tmpdir(), "citadel-inst-fallback-"));
@@ -22,16 +22,16 @@ describe("Layered Instruction Fallback (Project > User > Built-in Default)", () 
 		mkdirSync(userDir, { recursive: true });
 		mkdirSync(defaultDir, { recursive: true });
 
-		process.env.SISYPHUS_INSTRUCTIONS_DIR = userDir;
-		process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR = defaultDir;
+		process.env.CITADEL_INSTRUCTIONS_DIR = userDir;
+		process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR = defaultDir;
 	});
 
 	afterEach(() => {
-		if (origUserEnv === undefined) delete process.env.SISYPHUS_INSTRUCTIONS_DIR;
-		else process.env.SISYPHUS_INSTRUCTIONS_DIR = origUserEnv;
+		if (origUserEnv === undefined) delete process.env.CITADEL_INSTRUCTIONS_DIR;
+		else process.env.CITADEL_INSTRUCTIONS_DIR = origUserEnv;
 
-		if (origDefaultEnv === undefined) delete process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR;
-		else process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR = origDefaultEnv;
+		if (origDefaultEnv === undefined) delete process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR;
+		else process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR = origDefaultEnv;
 
 		rmSync(tempRoot, { recursive: true, force: true });
 	});

@@ -1,0 +1,29 @@
+{
+  "env": "development",
+  "providers": {
+    "ollama": {
+      "baseURL": "http://127.0.0.1:11434/v1",
+      "apiKey": "ollama"
+    }
+  },
+  "agents": {
+    "worker": {
+      "provider": "ollama",
+      "model": "llama3:8b",
+      "minWorkers": 1,
+      "maxWorkers": 5,
+      "maxRetries": 3
+    },
+    "gatekeeper": {
+      "provider": "ollama",
+      "model": "llama3:8b",
+      "minWorkers": 1,
+      "maxWorkers": 3
+    }
+  },
+  "pearls": {
+    "path": ".pearls",
+    "binary": "prl",
+    "autoSync": true
+  }
+}

@@ -12,7 +12,7 @@ describe("PearlsClient Shell Escaping", () => {
         setConfig({
             env: "development",
             providers: { ollama: {} },
-            pearls: { path: join(testDir, ".pearls"), binary: "/Users/origo/.cargo/bin/prl" },
+            pearls: { path: join(testDir, ".pearls"), binary: "prl" },
             agents: {
                 worker: { provider: "ollama", model: "mock" },
                 router: { provider: "ollama", model: "mock" },

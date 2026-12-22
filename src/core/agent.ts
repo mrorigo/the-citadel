@@ -427,7 +427,7 @@ export abstract class CoreAgent {
                 messages.push(...lastN);
             }
 
-            let result;
+            let result: Awaited<ReturnType<typeof generateText>>;
             try {
                 result = await this.executeGenerateText(messages, context?.abortSignal);
             } catch (error: any) {

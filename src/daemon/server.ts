@@ -501,7 +501,7 @@ export class DaemonServer {
 					return this.json({ pearls: [], tickets: [] });
 				}
 				const statusParam = url.searchParams.get("status");
-				let pearls;
+				let pearls: Awaited<ReturnType<PearlsClient["getAll"]>>;
 				if (statusParam) {
 					const parsedStatus = PearlStatusSchema.safeParse(statusParam);
 					if (!parsedStatus.success) {

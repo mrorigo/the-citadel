@@ -13,7 +13,7 @@ describe('Configuration System', () => {
 
     it('should allow accessing config synchronously after load', () => {
         const config = getConfig();
-        expect(config.worker.timeout).toBe(1200);
+        expect(config.agents.worker?.maxRetries).toBe(3);
     });
 });
 

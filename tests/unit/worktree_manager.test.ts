@@ -45,11 +45,11 @@ describe("WorktreeManager", () => {
 		expect(wt1.path).not.toBe(wt2.path);
 		expect(wt1.port).toBe(4500);
 		expect(wt2.port).toBe(4501);
-		expect(wt1.branch).toContain("sisyphus/jwt-auth");
+		expect(wt1.branch).toContain("citadel/jwt-auth");
 
 		const envContent = readFileSync(join(wt1.path, ".env.worktree"), "utf-8");
 		expect(envContent).toContain("PORT=4500");
-		expect(envContent).toContain("SISYPHUS_MOLECULE_ID=mol-1001");
+		expect(envContent).toContain("CITADEL_MOLECULE_ID=mol-1001");
 
 		// Idempotent re-provision returns same record
 		const wt1Again = manager.provision("mol-1001", "JWT Auth");
