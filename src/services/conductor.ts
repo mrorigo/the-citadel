@@ -17,6 +17,7 @@ import type { WorktreeManager } from "./worktree-manager";
 
 export type ConductorEventType =
 	| "conductor:status"
+	| "project:switched"
 	| "pearl:updated"
 	| "ticket:queued"
 	| "ticket:started"

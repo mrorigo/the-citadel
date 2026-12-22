@@ -23,6 +23,7 @@ export {
 	type RuntimeExecutionResult,
 } from "./runtimes";
 export { BrainIndex, type BrainEntry, type BrainKind } from "./core/brain";
+export { ProjectRegistry, type ProjectRecord } from "./core/projects";
 export {
 	evaluateAutonomyPolicy,
 	evaluatePermissionPolicy,

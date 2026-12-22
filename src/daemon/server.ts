@@ -4,15 +4,26 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { BrainIndex, type BrainKind } from "../core/brain";
-import { getFormulaRegistry } from "../core/formula";
+import { FormulaRegistry, getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
-import { type PearlStatus, PearlStatusSchema, type PearlsClient, getPearls } from "../core/pearls";
-import { type WorkQueue, getQueue } from "../core/queue";
-import { type Conductor, type ConductorEvent } from "../services/conductor";
+import { type PearlStatus, PearlStatusSchema, PearlsClient, getPearls } from "../core/pearls";
+import { ProjectRegistry } from "../core/projects";
+import { WorkQueue, getQueue } from "../core/queue";
+import { Conductor, type ConductorEvent } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
-import { type WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
-import type { WorktreeManager } from "../services/worktree-manager";
+import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
+import { WorktreeManager } from "../services/worktree-manager";
 import { SisyphusMcpHandler } from "./mcp-server";
+
+export interface ProjectContextBundle {
+	conductor: Conductor;
+	pearls: PearlsClient;
+	queue: WorkQueue;
+	workflowEngine: WorkflowEngine;
+	worktrees?: WorktreeManager;
+	formulasDir: string;
+	brainRootDir: string;
+}
 
 export interface DaemonServerOptions {
 	conductor: Conductor;
@@ -20,6 +31,9 @@ export interface DaemonServerOptions {
 	queue?: WorkQueue;
 	workflowEngine?: WorkflowEngine;
 	worktrees?: WorktreeManager;
+	projectRegistry?: ProjectRegistry;
+	activeProjectId?: string;
+	onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	host?: string;
 	port?: number;
 	token?: string;
@@ -41,6 +55,9 @@ export class DaemonServer {
 	private workflowEngine: WorkflowEngine;
 	private goalRunner: GoalRunner;
 	private worktrees?: WorktreeManager;
+	private projectRegistry: ProjectRegistry;
+	private activeProjectId: string | null;
+	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	private mcpHandler: SisyphusMcpHandler;
 	private host: string;
 	private port: number;
@@ -60,6 +77,19 @@ export class DaemonServer {
 		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
 		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
 		this.worktrees = options.worktrees;
+		this.projectRegistry = options.projectRegistry || new ProjectRegistry();
+		this.onProjectSwitch = options.onProjectSwitch;
+		this.brainRootDir = options.brainRootDir || process.cwd();
+		if (options.activeProjectId) {
+			this.activeProjectId = options.activeProjectId;
+		} else {
+			try {
+				const reg = this.projectRegistry.register(this.brainRootDir);
+				this.activeProjectId = reg.id;
+			} catch {
+				this.activeProjectId = null;
+			}
+		}
 		this.mcpHandler = new SisyphusMcpHandler({
 			conductor: this.conductor,
 			pearls: this.pearls,
@@ -68,9 +98,56 @@ export class DaemonServer {
 		this.host = options.host || "127.0.0.1";
 		this.port = options.port ?? 4141;
 		this.token = options.token;
-		this.formulasDir = options.formulasDir || resolve(process.cwd(), ".citadel", "formulas");
-		this.brainRootDir = options.brainRootDir || process.cwd();
+		this.formulasDir = options.formulasDir || resolve(this.brainRootDir, ".citadel", "formulas");
 		this.staticDir = options.staticDir;
+	}
+
+	private async switchProjectContext(projectPath: string, projectId: string): Promise<void> {
+		let bundle: ProjectContextBundle;
+		if (this.onProjectSwitch) {
+			bundle = await this.onProjectSwitch(projectPath);
+		} else {
+			const pearls = new PearlsClient(join(projectPath, ".pearls"));
+			const queue = new WorkQueue(join(projectPath, ".citadel", "queue.sqlite"));
+			const formulasDir = join(projectPath, ".citadel", "formulas");
+			const registry = new FormulaRegistry(formulasDir);
+			const workflowEngine = new WorkflowEngine(registry, pearls);
+			const worktrees = new WorktreeManager({ repoRoot: projectPath });
+			const conductor = new Conductor(pearls, queue, undefined, undefined, undefined, worktrees);
+			conductor.setSelfMcpUrl(`${this.url}/mcp`, this.token);
+			bundle = {
+				conductor,
+				pearls,
+				queue,
+				workflowEngine,
+				worktrees,
+				formulasDir,
+				brainRootDir: projectPath,
+			};
+		}
+
+		if (this.eventListener) {
+			this.conductor.off("event", this.eventListener);
+		}
+		this.conductor = bundle.conductor;
+		this.pearls = bundle.pearls;
+		this.queue = bundle.queue;
+		this.workflowEngine = bundle.workflowEngine;
+		this.worktrees = bundle.worktrees;
+		this.formulasDir = bundle.formulasDir;
+		this.brainRootDir = bundle.brainRootDir;
+		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
+		this.mcpHandler = new SisyphusMcpHandler({
+			conductor: this.conductor,
+			pearls: this.pearls,
+			workflowEngine: this.workflowEngine,
+		});
+		this.activeProjectId = projectId;
+
+		if (this.eventListener) {
+			this.conductor.on("event", this.eventListener);
+		}
+		this.conductor.emitEvent("project:switched", { projectId, path: projectPath });
 	}
 
 	public get url(): string {
@@ -136,6 +213,44 @@ export class DaemonServer {
 		const method = req.method;
 
 		try {
+			// GET /api/projects
+			if (method === "GET" && path === "/api/projects") {
+				return this.json({
+					activeProjectId: this.activeProjectId,
+					projects: this.projectRegistry.list(),
+				});
+			}
+
+			// POST /api/projects
+			if (method === "POST" && path === "/api/projects") {
+				const body = (await req.json()) as { path?: string; name?: string };
+				if (!body.path?.trim()) {
+					return this.json({ error: "Missing required field: path" }, 400);
+				}
+				const project = this.projectRegistry.register(body.path.trim(), body.name);
+				return this.json({ project }, 201);
+			}
+
+			// POST /api/projects/:id/select
+			const selectProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/select$/);
+			if (method === "POST" && selectProjectMatch?.[1]) {
+				const id = decodeURIComponent(selectProjectMatch[1]);
+				const project = this.projectRegistry.get(id);
+				if (!project) {
+					return this.json({ error: `Project not found: ${id}` }, 404);
+				}
+				await this.switchProjectContext(project.path, project.id);
+				return this.json({ activeProjectId: project.id, project });
+			}
+
+			// DELETE /api/projects/:id
+			const deleteProjectMatch = path.match(/^\/api\/projects\/([^/]+)$/);
+			if (method === "DELETE" && deleteProjectMatch?.[1]) {
+				const id = decodeURIComponent(deleteProjectMatch[1]);
+				const removed = this.projectRegistry.remove(id);
+				return this.json({ removed, id }, removed ? 200 : 404);
+			}
+
 			// GET /api/health
 			if (method === "GET" && path === "/api/health") {
 				return this.json({
