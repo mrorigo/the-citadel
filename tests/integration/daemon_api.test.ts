@@ -106,6 +106,7 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 			host: "127.0.0.1",
 			port: 0, // ephemeral port
 			formulasDir: join(tempDir, "formulas"),
+			brainRootDir: tempDir,
 		});
 		daemon.start();
 	});
@@ -203,6 +204,32 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 		const getBody = (await getRes.json()) as { formulas: Array<{ name: string; content: string }> };
 		expect(getBody.formulas.length).toBe(1);
 		expect(getBody.formulas[0]?.name).toBe("my_flow");
+	});
+
+	test("GET/PUT /api/brain, GET /api/pearls/:id/diff, and conductor.setSelfMcpUrl work end-to-end", async () => {
+		conductor.setSelfMcpUrl(`${daemon.url}/mcp`, "tok-1");
+		expect(conductor.getSelfMcpServer()?.url).toBe(`${daemon.url}/mcp`);
+		expect(conductor.getSelfMcpServer()?.headers?.Authorization).toBe("Bearer tok-1");
+
+		const putBrain = await fetch(`${daemon.url}/api/brain/concepts/arch`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ content: "---\ntitle: Architecture\n---\n\n# Architecture\nClean.\n" }),
+		});
+		expect(putBrain.status).toBe(200);
+
+		const getBrain = await fetch(`${daemon.url}/api/brain`);
+		expect(getBrain.status).toBe(200);
+		const brainBody = (await getBrain.json()) as { entries: Array<{ slug: string; title: string }> };
+		expect(brainBody.entries.some((e) => e.slug === "arch" && e.title === "Architecture")).toBe(
+			true,
+		);
+
+		const diffRes = await fetch(`${daemon.url}/api/pearls/prl-1/diff`);
+		expect(diffRes.status).toBe(200);
+		const diffBody = (await diffRes.json()) as { pearlId: string; files: string[]; diff: string };
+		expect(diffBody.pearlId).toBe("prl-1");
+		expect(Array.isArray(diffBody.files)).toBe(true);
 	});
 
 	test("Bearer token auth rejects unauthenticated requests when token is configured", async () => {

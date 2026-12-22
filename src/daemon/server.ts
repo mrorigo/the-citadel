@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -166,6 +167,50 @@ export class DaemonServer {
 				}
 				const tickets = this.queue.getAllTickets();
 				return this.json({ pearls, tickets });
+			}
+
+			// GET /api/pearls/:id/diff
+			const diffMatch = path.match(/^\/api\/pearls\/([^/]+)\/diff$/);
+			if (method === "GET" && diffMatch?.[1]) {
+				const id = decodeURIComponent(diffMatch[1]);
+				const pearl = await this.pearls.get(id);
+				const moleculeId = pearl.parent || pearl.id;
+				const wt = this.worktrees?.get(moleculeId);
+				const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : this.brainRootDir;
+
+				// Determine best base ref (main, master, or HEAD)
+				let baseRef = "HEAD";
+				for (const candidate of ["origin/main", "main", "master"]) {
+					const check = spawnSync("git", ["rev-parse", "--verify", "--quiet", candidate], { cwd });
+					if (check.status === 0) {
+						baseRef = candidate;
+						break;
+					}
+				}
+
+				const rangeArgs = baseRef === "HEAD" ? ["diff", "HEAD"] : ["diff", `${baseRef}...HEAD`];
+				let diffRes = spawnSync("git", rangeArgs, { cwd, encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 });
+				let filesRes = spawnSync("git", [...rangeArgs, "--name-only"], { cwd, encoding: "utf-8" });
+
+				// If committed diff is empty (e.g. uncommitted working tree edits), fall back to working tree diff
+				if (!diffRes.stdout?.trim()) {
+					diffRes = spawnSync("git", ["diff", "HEAD"], { cwd, encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 });
+					filesRes = spawnSync("git", ["diff", "HEAD", "--name-only"], { cwd, encoding: "utf-8" });
+				}
+
+				const files = (filesRes.stdout || "")
+					.split("\n")
+					.map((f) => f.trim())
+					.filter(Boolean);
+
+				return this.json({
+					pearlId: id,
+					cwd,
+					branch: wt?.branch || null,
+					baseRef,
+					files,
+					diff: diffRes.stdout || "",
+				});
 			}
 
 			// GET /api/pearls/:id

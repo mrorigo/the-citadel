@@ -48,6 +48,7 @@ export class Conductor extends EventEmitter {
 	private queue: WorkQueue;
 	private runtimes: RuntimeRegistry;
 	private worktrees?: WorktreeManager;
+	private selfMcpServer?: RuntimeMcpServerConfig;
 
 	constructor(
 		pearls?: PearlsClient,
@@ -150,6 +151,13 @@ export class Conductor extends EventEmitter {
 								url: srv.url,
 								headers: srv.headers,
 							}));
+
+							if (
+								this.selfMcpServer &&
+								!mcpServers.some((s) => s.name === this.selfMcpServer?.name)
+							) {
+								mcpServers.push(this.selfMcpServer);
+							}
 
 							try {
 								let prompt = `Process this task: ${pearl.title}`;
@@ -409,6 +417,18 @@ export class Conductor extends EventEmitter {
 
 	public getQueueInstance(): WorkQueue {
 		return this.queue;
+	}
+
+	public setSelfMcpUrl(url: string, token?: string): void {
+		this.selfMcpServer = {
+			name: "sisyphus",
+			url,
+			headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+		};
+	}
+
+	public getSelfMcpServer(): RuntimeMcpServerConfig | undefined {
+		return this.selfMcpServer;
 	}
 
 	private async validateEnvironment(): Promise<boolean> {

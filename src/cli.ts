@@ -10,7 +10,9 @@ import { getPearls } from "./core/pearls";
 import { getQueue } from "./core/queue";
 import { DaemonServer } from "./daemon/server";
 import { Conductor } from "./services/conductor";
+import { GitHubWatcher } from "./services/github-watcher";
 import { getWorkflowEngine } from "./services/workflow-engine";
+import { WorktreeManager } from "./services/worktree-manager";
 
 export { loadConfig, getPearls, getQueue, Conductor, getWorkflowEngine };
 
@@ -208,29 +210,50 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 		.option("--no-conductor", "Start API server without auto-starting the Conductor loop")
 		.action(async (options) => {
 			try {
-				await loadConfig();
-				const conductor = new Conductor();
+				const config = await loadConfig();
+				const worktrees = new WorktreeManager({
+					basePort: config.worktree?.basePort,
+				});
+				const conductor = new Conductor(
+					undefined,
+					undefined,
+					config,
+					undefined,
+					undefined,
+					worktrees,
+				);
+				const token = options.token || process.env.CITADEL_DAEMON_TOKEN;
 				const daemon = new DaemonServer({
 					conductor,
+					worktrees,
 					host: options.host,
 					port: Number.parseInt(options.port, 10),
-					token: options.token || process.env.CITADEL_DAEMON_TOKEN,
+					token,
 					staticDir: options.staticDir,
+				});
+				const githubWatcher = new GitHubWatcher({
+					pearls: conductor.getPearlsClient(),
+					conductor,
+					worktrees,
 				});
 
 				process.on("SIGINT", async () => {
 					console.log("\nReceived SIGINT. Stopping daemon...");
+					githubWatcher.stop();
 					daemon.stop();
 					await conductor.stop();
+					worktrees.close();
 					process.exit(0);
 				});
 
 				daemon.start();
+				conductor.setSelfMcpUrl(`${daemon.url}/mcp`, token);
 				if (options.conductor !== false) {
 					await conductor.start();
+					githubWatcher.start();
 				}
 
-				console.log(`Citadel Daemon running at ${daemon.url} (WS: /ws). Press Ctrl+C to stop.`);
+				console.log(`Citadel Daemon running at ${daemon.url} (WS: /ws, MCP: /mcp). Press Ctrl+C to stop.`);
 				await new Promise(() => {});
 			} catch (error) {
 				console.error("Failed to start Citadel Daemon:", error);
