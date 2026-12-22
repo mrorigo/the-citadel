@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import yaml from "js-yaml";
+import { slugify } from "./slug";
 import { minimatch } from "minimatch";
 import { logger } from "./logger";
 
@@ -51,16 +52,6 @@ function parseFrontmatter(raw: string): { meta: Record<string, unknown>; body: s
 	} catch {
 		return { meta: {}, body: raw.trim() };
 	}
-}
-
-function slugify(input: string): string {
-	return (
-		input
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(0, 48) || "entry"
-	);
 }
 
 export class BrainIndex {

@@ -9,83 +9,7 @@ import { WorkQueue } from "../../src/core/queue";
 import { DaemonServer } from "../../src/daemon/server";
 import { Conductor } from "../../src/services/conductor";
 import type { WorkflowEngine } from "../../src/services/workflow-engine";
-
-class MockPearlsClient {
-	public store = new Map<string, Pearl>();
-	public comments = new Map<string, Array<{ author: string; content: string; created_at: string }>>();
-
-	constructor() {
-		const now = new Date().toISOString();
-		this.store.set("prl-1", {
-			id: "prl-1",
-			title: "Implement CSV export",
-			status: "open",
-			priority: 1,
-			labels: ["hitl"],
-			created_at: now,
-			updated_at: now,
-		});
-	}
-
-	async doctor() {
-		return true;
-	}
-	async getAll() {
-		return Array.from(this.store.values());
-	}
-	async list(status?: string) {
-		return Array.from(this.store.values()).filter((p) => !status || p.status === status);
-	}
-	async ready() {
-		return this.list("open");
-	}
-	async get(id: string) {
-		const p = this.store.get(id);
-		if (!p) throw new Error(`Pearl ${id} not found`);
-		return p;
-	}
-	async create(title: string, opts: { description?: string; priority?: number; labels?: string[]; context?: Record<string, unknown> } = {}) {
-		const now = new Date().toISOString();
-		const id = `prl-new-${this.store.size + 1}`;
-		const pearl: Pearl = {
-			id,
-			title,
-			description: opts.description,
-			status: "open",
-			priority: (opts.priority ?? 2) as 0 | 1 | 2 | 3 | 4,
-			labels: opts.labels || [],
-			context: opts.context,
-			created_at: now,
-			updated_at: now,
-		};
-		this.store.set(id, pearl);
-		return pearl;
-	}
-	async update(id: string, changes: Partial<Pearl> & { remove_labels?: string[] }) {
-		const existing = await this.get(id);
-		let labels = changes.labels ? [...(existing.labels || []), ...changes.labels] : [...(existing.labels || [])];
-		if (changes.remove_labels) {
-			labels = labels.filter((l) => !changes.remove_labels?.includes(l));
-		}
-		const updated: Pearl = {
-			...existing,
-			...changes,
-			labels,
-			updated_at: new Date().toISOString(),
-		};
-		this.store.set(id, updated);
-		return updated;
-	}
-	async addComment(id: string, comment: string) {
-		const list = this.comments.get(id) || [];
-		list.push({ author: "human", content: comment, created_at: new Date().toISOString() });
-		this.comments.set(id, list);
-		return "ok";
-	}
-	async listComments(id: string) {
-		return this.comments.get(id) || [];
-	}
-}
+import { MockPearlsClient } from "../helpers/mock_pearls";
 
 describe("DaemonServer HTTP + WebSocket API", () => {
 	let tempDir: string;
@@ -97,7 +21,18 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 	beforeEach(() => {
 		tempDir = mkdtempSync(join(tmpdir(), "citadel-daemon-test-"));
 		queue = new WorkQueue(join(tempDir, "queue.sqlite"));
-		pearls = new MockPearlsClient();
+		const now = new Date().toISOString();
+		pearls = new MockPearlsClient([
+			{
+				id: "prl-1",
+				title: "Implement CSV export",
+				status: "open",
+				priority: 1,
+				labels: ["hitl"],
+				created_at: now,
+				updated_at: now,
+			},
+		]);
 		const config = ConfigSchema.parse({
 			providers: { ollama: { baseURL: "http://localhost:11434/v1", apiKey: "ollama" } },
 			agents: {

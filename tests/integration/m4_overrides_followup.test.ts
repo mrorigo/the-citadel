@@ -9,81 +9,40 @@ import { DaemonServer } from "../../src/daemon/server";
 import { ACPRuntime, DockerSandboxRuntime, RuntimeRegistry } from "../../src/runtimes";
 import { Conductor } from "../../src/services/conductor";
 import type { WorkflowEngine } from "../../src/services/workflow-engine";
-
-class MockM4Pearls {
-	public store = new Map<string, Pearl>();
-	public comments: Array<{ id: string; text: string }> = [];
-
-	constructor() {
-		const now = new Date().toISOString();
-		this.store.set("prl-review-1", {
-			id: "prl-review-1",
-			title: "Implement pagination",
-			status: "review",
-			priority: 1,
-			labels: ["review"],
-			context: {},
-			created_at: now,
-			updated_at: now,
-		});
-	}
-
-	async doctor() {
-		return true;
-	}
-	async getAll() {
-		return Array.from(this.store.values());
-	}
-	async list(status?: string) {
-		return Array.from(this.store.values()).filter((p) => !status || p.status === status);
-	}
-	async ready() {
-		return this.list("open");
-	}
-	async get(id: string) {
-		const p = this.store.get(id);
-		if (!p) throw new Error(`Not found: ${id}`);
-		return p;
-	}
-	async update(id: string, changes: Partial<Pearl>) {
-		const cur = await this.get(id);
-		const updated: Pearl = { ...cur, ...changes, updated_at: new Date().toISOString() };
-		this.store.set(id, updated);
-		return updated;
-	}
-	async addComment(id: string, text: string) {
-		this.comments.push({ id, text });
-		return "ok";
-	}
-	async listComments(id: string) {
-		return this.comments
-			.filter((c) => c.id === id)
-			.map((c) => ({ author: "human", content: c.text, created_at: new Date().toISOString() }));
-	}
-}
+import { MockPearlsClient } from "../helpers/mock_pearls";
 
 describe("M4: Per-Ticket Runtime Overrides & Follow-Up Resume", () => {
 	let tempDir: string;
 	let queue: WorkQueue;
-	let pearls: MockM4Pearls;
+	let pearls: MockPearlsClient;
 	let conductor: Conductor;
 	let daemon: DaemonServer;
 
 	const baseConfig = ConfigSchema.parse({
 		providers: { ollama: { baseURL: "http://localhost:11434/v1", apiKey: "ollama" } },
 		agents: {
-			worker: { provider: "ollama", model: "default-model", runtime: "ai-sdk" },
-			gatekeeper: { provider: "ollama", model: "default-model" },
+			worker: { provider: "ollama", model: "default-model", runtime: "ai-sdk", minWorkers: 0, maxWorkers: 1 },
+			gatekeeper: { provider: "ollama", model: "default-model", minWorkers: 0, maxWorkers: 1 },
 		},
-		worker: { min_workers: 0, max_workers: 1 },
-		gatekeeper: { min_workers: 0, max_workers: 1 },
 		pearls: { path: ".pearls", binary: "prl", autoSync: false },
 	});
 
 	beforeEach(() => {
 		tempDir = mkdtempSync(join(tmpdir(), "citadel-m4-test-"));
 		queue = new WorkQueue(join(tempDir, "queue.sqlite"));
-		pearls = new MockM4Pearls();
+		const now = new Date().toISOString();
+		pearls = new MockPearlsClient([
+			{
+				id: "prl-review-1",
+				title: "Implement pagination",
+				status: "review",
+				priority: 1,
+				labels: ["review"],
+				context: {},
+				created_at: now,
+				updated_at: now,
+			},
+		]);
 		conductor = new Conductor(pearls as unknown as PearlsClient, queue, baseConfig);
 		const mockEngine = {
 			init: async () => {},

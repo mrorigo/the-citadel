@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { slugify } from "./slug";
 
 export interface ProjectRecord {
 	id: string;
@@ -12,16 +13,6 @@ export interface ProjectRecord {
 interface RegistryFile {
 	lastActiveProjectId: string | null;
 	projects: ProjectRecord[];
-}
-
-function slugifyId(input: string): string {
-	return (
-		input
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-+|-+$/g, "")
-			.slice(0, 40) || "project"
-	);
 }
 
 export class ProjectRegistry {
@@ -96,10 +87,10 @@ export class ProjectRegistry {
 		}
 
 		const finalName = name?.trim() || basename(absPath);
-		let id = slugifyId(finalName);
+		let id = slugify(finalName, 40, "project");
 		let counter = 2;
 		while (state.projects.some((p) => p.id === id)) {
-			id = `${slugifyId(finalName)}-${counter++}`;
+			id = `${slugify(finalName, 40, "project")}-${counter++}`;
 		}
 
 		const record: ProjectRecord = {
