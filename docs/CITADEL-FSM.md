@@ -4,28 +4,35 @@ This document describes the lifecycle of a **Pearl** (task) within The Citadel, 
 
 ## Pearl States
 
-A Pearl can exist in one of four primary statuses:
+A Pearl can exist in one of six domain statuses (mapped onto `prl`'s `open`, `in_progress`, and `closed` statuses using mutually exclusive labels):
 
 ```mermaid
 stateDiagram-v2
     [*] --> open: Created
     open --> in_progress: Worker Picked Up
     open --> done: Short-circuit / Skip (Recovery)
+    in_progress --> needs_human: ask_decision() / Protected Path
+    needs_human --> open: Human Resolves Decision
     in_progress --> verify: submit_work()
+    in_progress --> review: PR Opened
     in_progress --> open: Agent Crash / Zombie Recovery
+    verify --> review: Gatekeeper Passes (Awaiting PR Merge)
     verify --> done: approve_work() / fail_work()
     verify --> open: reject_work()
-    verify --> verify: Evaluator Crash / Zombie Recovery
-    done --> open: Manual Reopen
+    review --> done: PR Merged / Auto-Merged / Approved
+    review --> open: Follow-up Feedback / Send Back
+    done --> open: Manual Reopen / Follow-up
     done --> [*]
 ```
 
 | Status            | Description                                                                                                                                           |
 | :---------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **`open`**        | The task is defined and ready for execution (provided dependencies are met). <br/> *Note: Pearls with `molecule:cooking` are hidden from the Router.* |
-| **`in_progress`** | A **Worker Agent** has actively claimed the task and is executing it.                                                                                 |
-| **`verify`**      | The Worker has submitted the work. It is now waiting for a **Gatekeeper** (Evaluator) to review it.                                                   |
-| **`done`**        | The task has been successfully completed and verified.                                                                                                |
+| **`in_progress`** | A **Worker Agent** (AI SDK, ACP, or Docker Sandbox) has claimed the task and is executing it.                                                         |
+| **`needs_human`** | Execution is paused waiting for a structured human decision (`ask_decision`) or protected-path escalation (`requireHumanApprovalOn`).                 |
+| **`verify`**      | The Worker has submitted work and is waiting for automated **Gatekeeper** (Evaluator) review.                                                         |
+| **`review`**      | Automated checks passed; waiting for human PR review or `GitHubWatcher` merge / auto-merge.                                                           |
+| **`done`**        | The task has been completed, verified, and (when applicable) merged.                                                                                  |
 
 ## State Validation & Persistence Guard
 

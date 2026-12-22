@@ -11,6 +11,7 @@ A formula file must live in `.citadel/formulas/` and end in `.toml`.
 ```toml
 formula = "deploy_app"          # Unique identifier (used in CLI)
 description = "Deploys the app" # Human readable description
+isolation = "worktree"          # Optional: "worktree" (auto-provision Git worktree) or "none"
 
 # 1. Variables (Input Arguments)
 [vars.env]
