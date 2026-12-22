@@ -136,8 +136,14 @@ Before reasoning from scratch, leverage available project tools:
 		}
 
 		if (ctx.role === "gatekeeper") {
-			parts.push(`## Verification Mode
-You are the Gatekeeper (Evaluator). Your purpose is to verify that the work meets the requirements. You MUST finalize with \`approve_work\`, \`reject_work\`, or \`fail_work\`.`);
+			parts.push(`## Verification Mode: FAIL-FAST
+You are the Gatekeeper (Evaluator). Your purpose is to verify that the work meets the requirements and acceptance tests defined in the task.
+
+### Rejection Priority
+If you detect that core requirements or acceptance tests are unfulfilled (e.g., a required file is missing, or a required state persistence was skipped), you MUST NOT loop or wait. Call \`reject_work\` IMMEDIATELY with a detailed explanation of what is missing.
+
+### Integrity Verification
+Before approving, you must explicitly search for evidence that the work has been properly persisted according to the task instructions.`);
 		}
 
 		return parts.length > 0 ? parts.join("\n\n") : null;
@@ -306,17 +312,22 @@ export class SubTaskProvider implements InstructionProvider {
 
 		try {
 			// Find all sub-tasks (pearls that BLOCK this one)
-			const subTasks = await this.pearls.runCommand(["list", "--json"]);
-			const allPearls = JSON.parse(subTasks);
-			const blockers = allPearls.filter((p: any) => p.successors?.includes(ctx.pearlId));
+			const allPearls = await this.pearls.getAll();
+			const currentPearl = allPearls.find((p) => p.id === ctx.pearlId);
+			if (!currentPearl) return null;
+
+			const blockers = allPearls.filter((p) => 
+				currentPearl.blockers?.includes(p.id)
+			);
 
 			if (blockers.length === 0) return null;
 
 			const parts = blockers.map((p: any) => {
 				const status = p.status.toUpperCase();
 				let outputNote = "";
-				if (p.output) {
-					outputNote = `\nOutput: ${typeof p.output === "string" ? p.output : JSON.stringify(p.output)}`;
+				const outputData = p.output || p.metadata?.output;
+				if (outputData) {
+					outputNote = `\nOutput: ${typeof outputData === "string" ? outputData : JSON.stringify(outputData)}`;
 				}
 				return `#### SUBTASK: ${p.title} (ID: ${p.id})
 Status: ${status}${outputNote}`;
@@ -341,11 +352,27 @@ export class ContextProvider implements InstructionProvider {
 	priority = 50;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
-		if (ctx.context?.custom_instructions) {
-			return `## DYNAMIC INSTRUCTIONS\n${ctx.context.custom_instructions}`;
+		if (!ctx.context || Object.keys(ctx.context).length === 0) return null;
+
+		const parts: string[] = [];
+
+		// Surface all context vars as structured data
+		const { custom_instructions, ...vars } = ctx.context;
+
+		if (Object.keys(vars).length > 0) {
+			const varLines = Object.entries(vars)
+				.map(([k, v]) => `- **${k}**: ${typeof v === 'string' ? v : JSON.stringify(v)}`)
+				.join('\n');
+			parts.push(`## TASK CONTEXT\nThe following context variables were provided for this task:\n${varLines}`);
 		}
-		return null;
+
+		if (custom_instructions) {
+			parts.push(`## DYNAMIC INSTRUCTIONS\n${custom_instructions}`);
+		}
+
+		return parts.length > 0 ? parts.join('\n\n') : null;
 	}
+
 }
 
 /**

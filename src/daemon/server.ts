@@ -357,7 +357,7 @@ export class DaemonServer {
 				await mkdir(this.formulasDir, { recursive: true });
 				const filePath = join(this.formulasDir, `${name}.toml`);
 				await writeFile(filePath, body.content, "utf-8");
-				await getFormulaRegistry().loadAll().catch(() => {});
+				await getFormulaRegistry().loadAll?.().catch(() => {});
 				return this.json({ name, saved: true });
 			}
 
