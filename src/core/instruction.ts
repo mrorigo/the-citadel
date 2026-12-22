@@ -1,6 +1,41 @@
 import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
+const BUNDLED_INSTRUCTIONS_DIR = resolve(MODULE_DIR, "../../.citadel/instructions");
+
+/**
+ * Resolves an instruction markdown file in layered priority order:
+ * 1. Project override:  <workspacePath>/.citadel/instructions/<filename>
+ * 2. User-global:       $SISYPHUS_INSTRUCTIONS_DIR or ~/.sisyphus/instructions/<filename>
+ * 3. Built-in default:  $SISYPHUS_DEFAULT_INSTRUCTIONS_DIR or bundled .citadel/instructions/<filename>
+ */
+export function resolveInstructionFile(
+	filename: string,
+	workspacePath?: string,
+): string | null {
+	const root = workspacePath || process.cwd();
+	const userGlobalDir =
+		process.env.SISYPHUS_INSTRUCTIONS_DIR || join(homedir(), ".sisyphus", "instructions");
+	const defaultDir =
+		process.env.SISYPHUS_DEFAULT_INSTRUCTIONS_DIR || BUNDLED_INSTRUCTIONS_DIR;
+
+	const candidates = [
+		resolve(root, ".citadel/instructions", filename),
+		resolve(userGlobalDir, filename),
+		resolve(defaultDir, filename),
+	];
+
+	for (const candidate of candidates) {
+		if (existsSync(candidate)) {
+			return candidate;
+		}
+	}
+	return null;
+}
 import type { AgentRole } from "../config/schema";
 import { getProjectContext } from "../services/project-context";
 import { getPearls, type PearlsClient } from "./pearls";
@@ -122,10 +157,10 @@ export class BuiltinProvider implements InstructionProvider {
 		if (BuiltinProvider.WORKER_TYPE_ROLES.includes(ctx.role)) {
 			parts.push(`## Worker Base Protocol
 
-### Skills & Codebase Intelligence
+### Skills & Codebase Exploration
 Before reasoning from scratch, leverage available project tools:
 - **Skills**: Use \`skills:list_skills\` and \`skills:get_skill\` to load domain-specific methodologies.
-- **CodeSmart**: Use \`codesmart:*\` tools to inspect codebase structure, patterns, and change impact.
+- **Codebase**: Inspect existing patterns, symbols, and tests before making changes.
 
 ### Persistence & Git
 - Every successful task must result in an atomic Git commit.
@@ -151,19 +186,16 @@ Before approving, you must explicitly search for evidence that the work has been
 }
 
 /**
- * Loads role-specific instructions from .citadel/instructions/role-${role}.md
+ * Loads role-specific instructions using layered resolution:
+ * project (.citadel/instructions/) -> user (~/.sisyphus/instructions/) -> built-in defaults.
  */
 export class RoleProvider implements InstructionProvider {
 	name = "role";
 	priority = 20;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
-		const root = ctx.workspacePath || process.cwd();
-		const path = resolve(
-			root,
-			`.citadel/instructions/role-${ctx.role}.md`,
-		);
-		if (existsSync(path)) {
+		const path = resolveInstructionFile(`role-${ctx.role}.md`, ctx.workspacePath);
+		if (path) {
 			try {
 				return await readFile(path, "utf-8");
 			} catch (err) {
@@ -256,7 +288,8 @@ export class FormulaProvider implements InstructionProvider {
 }
 
 /**
- * Loads instructions based on tags (labels) like .citadel/instructions/tag-git.md
+ * Loads instructions based on tags (labels) like tag-git.md using layered resolution:
+ * project (.citadel/instructions/) -> user (~/.sisyphus/instructions/) -> built-in defaults.
  */
 export class TagProvider implements InstructionProvider {
 	name = "tag";
@@ -265,27 +298,24 @@ export class TagProvider implements InstructionProvider {
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
 		if (!ctx.labels || ctx.labels.length === 0) return null;
 
-		const root = ctx.workspacePath || process.cwd();
-		const baseDir = resolve(root, ".citadel/instructions");
-		if (!existsSync(baseDir)) return null;
-
 		const results: string[] = [];
 		for (const label of ctx.labels) {
 			const tagName = (label.startsWith("tag:") ? label.split(":")[1] : label) || label;
 			const normalizedName = tagName.replace(/:/g, "-");
 
-			const paths = [
-				{ path: join(baseDir, `tag-${normalizedName}.md`), label: `## TAG: ${tagName}` },
-				{ path: join(baseDir, `tag-${normalizedName}--${ctx.role}.md`), label: `## TAG: ${tagName} (Role: ${ctx.role})` },
+			const entries = [
+				{ filename: `tag-${normalizedName}.md`, label: `## TAG: ${tagName}` },
+				{ filename: `tag-${normalizedName}--${ctx.role}.md`, label: `## TAG: ${tagName} (Role: ${ctx.role})` },
 			];
 
-			for (const p of paths) {
-				if (existsSync(p.path)) {
+			for (const entry of entries) {
+				const resolvedPath = resolveInstructionFile(entry.filename, ctx.workspacePath);
+				if (resolvedPath) {
 					try {
-						const content = await readFile(p.path, "utf-8");
-						results.push(`${p.label}\n${content}`);
+						const content = await readFile(resolvedPath, "utf-8");
+						results.push(`${entry.label}\n${content}`);
 					} catch (err) {
-						logger.error(`[TagProvider] Failed to read ${p.path}:`, err);
+						logger.error(`[TagProvider] Failed to read ${resolvedPath}:`, err);
 					}
 				}
 			}

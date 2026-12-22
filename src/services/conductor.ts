@@ -5,6 +5,7 @@ import type { CitadelConfig } from "../config/schema";
 import { AgentStepLimitReachedError } from "../core/agent";
 import { evaluatePermissionPolicy } from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
+import { getInstructionService } from "../core/instruction";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
@@ -174,10 +175,26 @@ export class Conductor extends EventEmitter {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off and ensure you use 'submit_work' once finished. Check the logs and current state to avoid repeating work.`;
 								}
 
+								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)
+								let systemInstructions: string | undefined;
+								if (runtime.name !== "ai-sdk") {
+									systemInstructions = await getInstructionService(this.pearls).buildPrompt(
+										{
+											role,
+											pearlId: ticket.pearl_id,
+											labels: pearl.labels,
+											workspacePath,
+											context: { ...(pearl.context || {}), pearl },
+										},
+										`You are a ${role}. Execute the request.`,
+									);
+								}
+
 								const execResult = await runtime.execute({
 									pearl,
 									role,
 									prompt,
+									systemInstructions,
 									workspacePath,
 									resumeSessionId: savedSession?.session_id,
 									model: runtimeOverride?.model,

@@ -109,7 +109,6 @@ export class DaemonServer {
 		return {
 			prl: hasBin("prl"),
 			git: hasBin("git"),
-			codesmart: hasBin("codesmart"),
 			acpAgents: acpCandidates.filter((b) => hasBin(b)),
 			initialized: existsSync(join(this.brainRootDir, ".pearls")),
 		};
