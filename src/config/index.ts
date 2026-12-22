@@ -32,9 +32,9 @@ export async function loadConfig(
 	);
 	if (existing) return existing;
 
-	// Default: citadel.config.ts in CWD
+	// Load .citadel/config.ts in baseDir
 	const baseDir = options?.cwd || process.cwd();
-	const configPath = resolve(baseDir, "citadel.config.ts");
+	const configPath = resolve(baseDir, ".citadel", "config.ts");
 	let userConfig: Partial<CitadelConfig> = {};
 
 	if (existsSync(configPath)) {
@@ -44,7 +44,7 @@ export async function loadConfig(
 			userConfig = mod.default || {};
 			// If they used defineConfig, it just returns the object
 		} catch (error) {
-			console.warn("Failed to load citadel.config.ts:", error);
+			console.warn("Failed to load .citadel/config.ts:", error);
 		}
 	} else if (options?.allowDefault) {
 		userConfig = {

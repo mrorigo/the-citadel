@@ -50,10 +50,10 @@ export function runCLI() {
 				console.log("✅ Created .citadel/ structure");
 
 				// 2. Scaffold Config
-				const configPath = join(cwd, "citadel.config.ts");
+				const configPath = join(citadelDir, "config.ts");
 				try {
 					await access(configPath);
-					console.log("ℹ️  citadel.config.ts already exists");
+					console.log("ℹ️  .citadel/config.ts already exists");
 				} catch {
 					const configTemplate = `
 export default {
@@ -104,7 +104,7 @@ export default {
 };
 `;
 					await writeFile(configPath, configTemplate.trim());
-					console.log("✅ Created citadel.config.ts (Ollama default)");
+					console.log("✅ Created .citadel/config.ts (Ollama default)");
 				}
 
 				// 3. Scaffold AGENTS.md
@@ -233,7 +233,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 					}
 				}
 
-				const hasConfig = existsSync(join(process.cwd(), "citadel.config.ts"));
+				const hasConfig = existsSync(join(process.cwd(), ".citadel", "config.ts"));
 				const config = await loadConfig({ allowDefault: !hasConfig });
 				const worktrees = new WorktreeManager({
 					basePort: config.worktree?.basePort,
