@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { dirname, resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import {
@@ -93,7 +94,26 @@ export class ACPRuntime implements WorkerRuntime {
 		this.options = options;
 	}
 
-	private resolveCommand(model?: string): {
+	private resolveWorktreeGitCommonDir(workspacePath: string): string | null {
+		try {
+			const dotGit = join(workspacePath, ".git");
+			if (!existsSync(dotGit) || !statSync(dotGit).isFile()) return null;
+			const content = readFileSync(dotGit, "utf-8").trim();
+			const match = content.match(/^gitdir:\s*(.+)$/m);
+			if (!match?.[1]) return null;
+			const gitDir = resolve(workspacePath, match[1].trim());
+			// .git/worktrees/<name> -> common .git directory is two levels up
+			const commonDir = resolve(gitDir, "..", "..");
+			return existsSync(commonDir) ? realpathSync(commonDir) : null;
+		} catch {
+			return null;
+		}
+	}
+
+	private resolveCommand(
+		model?: string,
+		workspacePath?: string,
+	): {
 		command: string;
 		args: string[];
 		modelAppliedViaCli: boolean;
@@ -119,6 +139,23 @@ export class ACPRuntime implements WorkerRuntime {
 			modelAppliedViaCli = true;
 		}
 
+		// When running codex-acp inside a Git worktree, `.git` points to the parent
+		// repo's `.git/worktrees/<name>` directory outside `cwd`. Grant Codex's
+		// workspace-write sandbox write access to that common `.git` dir so
+		// `git add` / `git commit` can create `index.lock` and update worktree refs.
+		if (
+			workspacePath &&
+			(this.options.preset === "codex" || base.args.some((a) => a.includes("codex-acp")))
+		) {
+			const gitCommonDir = this.resolveWorktreeGitCommonDir(workspacePath);
+			if (gitCommonDir) {
+				base.args.push(
+					"-c",
+					`sandbox_workspace_write.writable_roots=${JSON.stringify([gitCommonDir])}`,
+				);
+			}
+		}
+
 		return { ...base, modelAppliedViaCli };
 	}
 
@@ -134,7 +171,7 @@ export class ACPRuntime implements WorkerRuntime {
 		if (this.options.target) {
 			target = this.options.target;
 		} else {
-			const resolved = this.resolveCommand(req.model);
+			const resolved = this.resolveCommand(req.model, req.workspacePath);
 			const { command, args } = resolved;
 			modelAppliedViaCli = resolved.modelAppliedViaCli;
 			logger.info(`[ACPRuntime] Spawning ACP agent: ${command} ${args.join(" ")}`, {
@@ -217,6 +254,12 @@ export class ACPRuntime implements WorkerRuntime {
 					});
 				} else if (update.sessionUpdate === "plan") {
 					req.onUpdate?.({ kind: "plan", raw: update });
+				} else if (
+					update.sessionUpdate === "usage_update" ||
+					update.sessionUpdate === "session_info_update" ||
+					update.sessionUpdate === "available_commands_update"
+				) {
+					// Ignore noisy protocol telemetry updates in the live Activity trace
 				} else {
 					req.onUpdate?.({ kind: "raw", raw: update });
 				}
