@@ -422,9 +422,32 @@ export class DaemonServer {
 					return new Response("WebSocket upgrade failed", { status: 400 });
 				}
 
-				if (url.pathname === "/mcp" && req.method === "POST") {
+				if (url.pathname === "/mcp") {
+					if (req.method === "OPTIONS") {
+						return new Response(null, {
+							status: 204,
+							headers: {
+								"access-control-allow-origin": "*",
+								"access-control-allow-methods": "POST, DELETE, OPTIONS",
+								"access-control-allow-headers": "content-type, authorization, mcp-session-id, accept",
+								"access-control-expose-headers": "mcp-session-id",
+							},
+						});
+					}
 					if (!this.isAuthorized(req, url)) {
 						return this.json({ error: "Unauthorized" }, 401);
+					}
+					if (req.method === "GET") {
+						return new Response("SSE stream not supported", {
+							status: 405,
+							headers: { allow: "POST, DELETE, OPTIONS" },
+						});
+					}
+					if (req.method === "DELETE") {
+						return new Response(null, { status: 204 });
+					}
+					if (req.method !== "POST") {
+						return new Response("Method Not Allowed", { status: 405 });
 					}
 					return (async () => {
 						try {
@@ -434,17 +457,24 @@ export class DaemonServer {
 								method: string;
 								params?: Record<string, unknown>;
 							};
-							// Per MCP Streamable HTTP spec (2025-03-26), JSON-RPC notifications
-							// (no id, or notifications/*) MUST receive 202 Accepted with an empty body.
+							const sessionId =
+								req.headers.get("mcp-session-id") ||
+								(body.method === "initialize" ? crypto.randomUUID() : undefined);
+							const extraHeaders: Record<string, string> = {
+								"access-control-allow-origin": "*",
+								"access-control-expose-headers": "mcp-session-id",
+							};
+							if (sessionId) extraHeaders["mcp-session-id"] = sessionId;
+
 							if (body.id === undefined || body.method?.startsWith("notifications/")) {
 								await this.mcpHandler.handle(body).catch(() => {});
-								return new Response(null, {
-									status: 202,
-									headers: { "access-control-allow-origin": "*" },
-								});
+								return new Response(null, { status: 202, headers: extraHeaders });
 							}
 							const response = await this.mcpHandler.handle(body);
-							return this.json(response);
+							return new Response(JSON.stringify(response), {
+								status: 200,
+								headers: { "content-type": "application/json", ...extraHeaders },
+							});
 						} catch (err) {
 							return this.json(
 								{
