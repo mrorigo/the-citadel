@@ -1,6 +1,7 @@
 import type { LanguageModel } from "ai";
 import type { z } from "zod";
 import { type AgentContext, CoreAgent } from "../core/agent";
+import { getConfig } from "../config";
 import { type AgentRole } from "../config/schema";
 import { getPearls, type PearlsClient } from "../core/pearls";
 import { getFormulaRegistry } from "../core/formula";
@@ -27,20 +28,30 @@ export class WorkerAgent extends CoreAgent {
         super(role, model, pearlsClient);
         this.requiresExplicitCompletion = true;
 
+        let isReadOnly = false;
+        try {
+            isReadOnly = getConfig().agents?.[role]?.readOnly === true;
+        } catch {
+            // Config may not be loaded in isolated unit tests
+        }
+
         // --- Native Worktree-Scoped Filesystem & Search Tools ---
         this.registerTool(readFileTool.name, readFileTool.description, readFileTool.schema, readFileTool.handler);
-        this.registerTool(writeFileTool.name, writeFileTool.description, writeFileTool.schema, writeFileTool.handler);
-        this.registerTool(editFileTool.name, editFileTool.description, editFileTool.schema, editFileTool.handler);
         this.registerTool(listFilesTool.name, listFilesTool.description, listFilesTool.schema, listFilesTool.handler);
         this.registerTool(grepSearchTool.name, grepSearchTool.description, grepSearchTool.schema, grepSearchTool.handler);
 
-        // --- Shell Execution (Static) ---
-        this.registerTool(
-            runCommandTool.name,
-            runCommandTool.description,
-            runCommandTool.schema,
-            runCommandTool.handler,
-        );
+        if (!isReadOnly) {
+            this.registerTool(writeFileTool.name, writeFileTool.description, writeFileTool.schema, writeFileTool.handler);
+            this.registerTool(editFileTool.name, editFileTool.description, editFileTool.schema, editFileTool.handler);
+
+            // --- Shell Execution (Static) ---
+            this.registerTool(
+                runCommandTool.name,
+                runCommandTool.description,
+                runCommandTool.schema,
+                runCommandTool.handler,
+            );
+        }
 
         // Register default tools for easy access/discovery
         this.registerSdkTool("submit_work", createSubmitWorkTool({}, undefined, this.pearlsClient));

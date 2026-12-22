@@ -33,6 +33,7 @@ export const FormulaStepSchema = z.object({
 	context: z.record(z.string(), z.string()).optional(), // Input context with {{ref}} support
 	labels: z.array(z.string()).optional(), // Custom labels for the pearl
 	agent: z.string().optional(), // Agent role assigned to perform this step
+	verifier: z.string().optional(), // Gatekeeper role assigned to verify this step
 });
 
 export const FormulaSchema = z.object({

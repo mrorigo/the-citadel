@@ -1,7 +1,7 @@
 import { EventEmitter } from "node:events";
 import { EvaluatorAgent } from "../agents/evaluator";
 import { getConfig } from "../config";
-import type { CitadelConfig } from "../config/schema";
+import { type CitadelConfig, isGatekeeperRole } from "../config/schema";
 import { AgentStepLimitReachedError } from "../core/agent";
 import { evaluatePermissionPolicy } from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
@@ -44,6 +44,7 @@ export class Conductor extends EventEmitter {
 
 	// Pools
 	private pools: Map<string, WorkerPool> = new Map();
+	private gatekeeperPools: Map<string, WorkerPool> = new Map();
 	private gatekeeperPool: WorkerPool;
 
 	private pearls: PearlsClient;
@@ -75,8 +76,10 @@ export class Conductor extends EventEmitter {
 		);
 
 		// Initialize Specialized Worker Pools
-		// We create a pool for every agent role defined in the configuration (except gatekeeper)
-		const roles = Object.keys(this.config.agents).filter(r => r !== 'gatekeeper');
+		// We create a worker pool for every non-gatekeeper agent role defined in the configuration
+		const roles = Object.keys(this.config.agents).filter(
+			(r) => !isGatekeeperRole(r, this.config.agents[r]),
+		);
 		for (const role of roles) {
 			const pool = new PoolClass(
 				role,
@@ -285,86 +288,98 @@ export class Conductor extends EventEmitter {
 			this.pools.set(role, pool);
 		}
 
-		// Initialize Gatekeeper Pool
-		this.gatekeeperPool = new PoolClass(
-			"gatekeeper",
-			(id: string) =>
-				new Hook(
-					id,
-					"gatekeeper",
-					async (ticket) => {
-						logger.info(`[Gatekeeper] Verifying ${ticket.pearl_id}`, {
-							pearlId: ticket.pearl_id,
-						});
-						const agent = new EvaluatorAgent(undefined, this.pearls);
-						const pearl = await this.pearls.get(ticket.pearl_id);
+		// Initialize Gatekeeper / Verifier Pools
+		const gatekeeperRoles = Object.keys(this.config.agents).filter((r) =>
+			isGatekeeperRole(r, this.config.agents[r]),
+		);
+		if (!gatekeeperRoles.includes("gatekeeper")) {
+			gatekeeperRoles.unshift("gatekeeper");
+		}
 
-
-						const submittedWork = pearl.output || this.queue.getOutput(ticket.pearl_id);
-
-						if (!submittedWork) {
-							logger.warn(
-								`[Gatekeeper] No submitted work found for ${ticket.pearl_id} (retrieved 'null' from queue). Evaluator may reject.`,
-								{ pearlId: ticket.pearl_id },
-							);
-						}
-
-						// Execute onPearlStart lifecycle hook
-						if (this.config.hooks?.onPearlStart) {
-							try {
-								await this.config.hooks.onPearlStart(pearl);
-							} catch (err) {
-								logger.error(`[Gatekeeper] Error in onPearlStart hook:`, err);
-							}
-						}
-
-						try {
-							const verifyPrompt = [
-								`# Verify submitted work: ${pearl.title}`,
-								pearl.acceptance_test ? `\n## Acceptance Test\nYou MUST evaluate against this criterion:\n${pearl.acceptance_test}` : "",
-								pearl.labels?.some((l) => l.startsWith("step:"))
-									? `\n## Step Context\nThis is a "${pearl.labels.find((l) => l.startsWith("step:"))}" type task.`
-									: "",
-							].join("\n");
-
-							await agent.run(verifyPrompt, {
+		for (const gkRole of gatekeeperRoles) {
+			const gkCfg = this.config.agents[gkRole];
+			const gkPool = new PoolClass(
+				gkRole,
+				(id: string) =>
+					new Hook(
+						id,
+						gkRole,
+						async (ticket) => {
+							logger.info(`[${gkRole}] Verifying ${ticket.pearl_id}`, {
 								pearlId: ticket.pearl_id,
-								pearl,
-								submitted_work: submittedWork,
+								role: gkRole,
 							});
+							const agent = new EvaluatorAgent(undefined, this.pearls, gkRole);
+							const pearl = await this.pearls.get(ticket.pearl_id);
 
-							// Check if the pearl was actually transitioned by the agent
-							const finalPearl = await this.pearls.get(ticket.pearl_id);
+							const submittedWork = pearl.output || this.queue.getOutput(ticket.pearl_id);
 
-							if (finalPearl.status === "verify") {
-								// Agent exited without calling approve_work or reject_work
+							if (!submittedWork) {
 								logger.warn(
-									`[Gatekeeper] Agent exited without decision for ${ticket.pearl_id}`,
+									`[${gkRole}] No submitted work found for ${ticket.pearl_id} (retrieved 'null' from queue). Evaluator may reject.`,
 									{ pearlId: ticket.pearl_id },
+								);
+							}
+
+							// Execute onPearlStart lifecycle hook
+							if (this.config.hooks?.onPearlStart) {
+								try {
+									await this.config.hooks.onPearlStart(pearl);
+								} catch (err) {
+									logger.error(`[${gkRole}] Error in onPearlStart hook:`, err);
+								}
+							}
+
+							try {
+								const verifyPrompt = [
+									`# Verify submitted work: ${pearl.title}`,
+									pearl.acceptance_test ? `\n## Acceptance Test\nYou MUST evaluate against this criterion:\n${pearl.acceptance_test}` : "",
+									pearl.labels?.some((l) => l.startsWith("step:"))
+										? `\n## Step Context\nThis is a "${pearl.labels.find((l) => l.startsWith("step:"))}" type task.`
+										: "",
+								].join("\n");
+
+								await agent.run(verifyPrompt, {
+									pearlId: ticket.pearl_id,
+									pearl,
+									submitted_work: submittedWork,
+								});
+
+								// Check if the pearl was actually transitioned by the agent
+								const finalPearl = await this.pearls.get(ticket.pearl_id);
+
+								if (finalPearl.status === "verify") {
+									// Agent exited without calling approve_work or reject_work
+									logger.warn(
+										`[${gkRole}] Agent exited without decision for ${ticket.pearl_id}`,
+										{ pearlId: ticket.pearl_id },
+									);
+									await this.pearls.update(ticket.pearl_id, {
+										status: "verify",
+										labels: [...(finalPearl.labels || []), "evaluator-incomplete"],
+									});
+									// Note: We keep it in 'verify' so it can be re-evaluated
+								}
+							} catch (error) {
+								// Agent crashed - keep in verify for retry
+								logger.error(
+									`[${gkRole}] Agent failed for ${ticket.pearl_id}`,
+									error,
 								);
 								await this.pearls.update(ticket.pearl_id, {
 									status: "verify",
-									labels: [...(finalPearl.labels || []), "evaluator-incomplete"],
+									labels: [...(pearl.labels || []), "evaluator-error"],
 								});
-								// Note: We keep it in 'verify' so it can be re-evaluated
 							}
-						} catch (error) {
-							// Agent crashed - keep in verify for retry
-							logger.error(
-								`[Gatekeeper] Agent failed for ${ticket.pearl_id}`,
-								error,
-							);
-							await this.pearls.update(ticket.pearl_id, {
-								status: "verify",
-								labels: [...(pearl.labels || []), "evaluator-error"],
-							});
-						}
-					},
-					this.queue,
-					this.config.agents.gatekeeper?.maxRetries ?? 3,
-				),
-			this.config.agents.gatekeeper?.minWorkers ?? 1,
-		);
+						},
+						this.queue,
+						gkCfg?.maxRetries ?? 3,
+					),
+				gkCfg?.minWorkers ?? 1,
+			);
+			this.gatekeeperPools.set(gkRole, gkPool);
+		}
+		this.gatekeeperPool = this.gatekeeperPools.get("gatekeeper")!;
 	}
 
 	async start() {
@@ -387,7 +402,9 @@ export class Conductor extends EventEmitter {
 		for (const pool of this.pools.values()) {
 			pool.start();
 		}
-		this.gatekeeperPool.start();
+		for (const gkPool of this.gatekeeperPools.values()) {
+			gkPool.start();
+		}
 
 		// Start Router Loop
 		this.emitEvent("conductor:status", { running: true });
@@ -401,7 +418,9 @@ export class Conductor extends EventEmitter {
 		for (const pool of this.pools.values()) {
 			pool.stop();
 		}
-		this.gatekeeperPool.stop();
+		for (const gkPool of this.gatekeeperPools.values()) {
+			gkPool.stop();
+		}
 
 		if (this.routerTimer) {
 			clearTimeout(this.routerTimer);
@@ -778,21 +797,33 @@ export class Conductor extends EventEmitter {
 					continue;
 				}
 
-				logger.info(`[Router] Routing pearl ${pearl.id} to gatekeeper`, {
+		let targetVerifier =
+					(fresh.context?.verifier as string) ||
+					(fresh.metadata?.verifier as string) ||
+					"gatekeeper";
+				if (!this.gatekeeperPools.has(targetVerifier)) {
+					logger.warn(
+						`[Router] Verifier '${targetVerifier}' not found in gatekeeper pools. Falling back to 'gatekeeper' for ${pearl.id}`,
+					);
+					targetVerifier = "gatekeeper";
+				}
+
+				logger.info(`[Router] Routing pearl ${pearl.id} to ${targetVerifier}`, {
 					pearlId: pearl.id,
+					targetRole: targetVerifier,
 				});
 
-				// Deterministic routing: verify -> gatekeeper
-				queue.enqueue(pearl.id, fresh.priority, "gatekeeper");
+				// Deterministic routing: verify -> gatekeeper (or specialized verifier)
+				queue.enqueue(pearl.id, fresh.priority, targetVerifier);
 				this.emitEvent("ticket:queued", {
 					pearlId: pearl.id,
 					priority: fresh.priority,
-					targetRole: "gatekeeper",
+					targetRole: targetVerifier,
 				});
 			} else {
 				// CLEANUP: Check for Zombie Worker Ticket
-				// If pearl is 'verify' but active ticket is 'worker' (processing or queued), the worker is effectively done/stuck.
-				if (active.target_role === "worker" && active.status !== "completed") {
+				// If pearl is 'verify' but active ticket is a worker role (not a gatekeeper), the worker is effectively done/stuck.
+				if (!this.gatekeeperPools.has(active.target_role) && active.status !== "completed") {
 					logger.warn(
 						`[Router] Found zombie worker ticket for verify pearl ${pearl.id}. Cleaning up.`,
 						{ pearlId: pearl.id, ticketId: active.id },
@@ -831,16 +862,17 @@ export class Conductor extends EventEmitter {
 		}
 
 		// Scale Gatekeepers
-		const gkCfg = this.config.agents.gatekeeper;
-		const gatekeeperPending = this.queue.getPendingCount("gatekeeper");
-		let targetGatekeepers = Math.ceil(
-			gatekeeperPending * (gkCfg?.loadFactor ?? 1.0),
-		);
-		targetGatekeepers = Math.max(
-			gkCfg?.minWorkers ?? 1,
-			Math.min(targetGatekeepers, gkCfg?.maxWorkers ?? 5),
-		);
-
-		await this.gatekeeperPool.resize(targetGatekeepers);
+		for (const [gkRole, gkPool] of this.gatekeeperPools.entries()) {
+			const gkCfg = this.config.agents[gkRole];
+			const gatekeeperPending = this.queue.getPendingCount(gkRole);
+			let targetGatekeepers = Math.ceil(
+				gatekeeperPending * (gkCfg?.loadFactor ?? 1.0),
+			);
+			targetGatekeepers = Math.max(
+				gkCfg?.minWorkers ?? 1,
+				Math.min(targetGatekeepers, gkCfg?.maxWorkers ?? 5),
+			);
+			await gkPool.resize(targetGatekeepers);
+		}
 	}
 }

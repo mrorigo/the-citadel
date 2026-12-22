@@ -143,6 +143,9 @@ export class WorkflowEngine {
 				if (formula.context_files?.length) {
 					finalContext.context_files = formula.context_files.join(', ');
 				}
+				if (step.verifier) {
+					finalContext.verifier = step.verifier;
+				}
 
 				const pearl = await pearls.create(title, {
 					parent: rootPearl.id,

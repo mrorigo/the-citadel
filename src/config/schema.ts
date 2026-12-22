@@ -27,6 +27,8 @@ export const ConfigSchema = z.object({
 		z.object({
 			provider: z.enum(["openai", "anthropic", "ollama"]),
 			model: z.string(),
+			kind: z.enum(["worker", "gatekeeper"]).optional(),
+			readOnly: z.boolean().optional(),
 			runtime: z.enum(["ai-sdk", "acp", "docker-sandbox"]).default("ai-sdk").optional(),
 			acpPreset: z.enum(["claude-code", "codex", "gemini", "opencode", "ollama-opencode"]).optional(),
 			acpCommand: z.string().optional(),
@@ -128,6 +130,14 @@ export const ConfigSchema = z.object({
 export type CitadelConfig = z.infer<typeof ConfigSchema>;
 export type CitadelConfigInput = z.input<typeof ConfigSchema>;
 export type AgentRole = string;
+
+export function isGatekeeperRole(
+	role: string,
+	cfg?: { kind?: "worker" | "gatekeeper" },
+): boolean {
+	if (cfg?.kind) return cfg.kind === "gatekeeper";
+	return role === "gatekeeper";
+}
 
 export function defineConfig(config: CitadelConfigInput): CitadelConfigInput {
 	return config;

@@ -300,6 +300,34 @@ Citadel tracks registered repositories in `~/.citadel/projects.json` (rememberin
 - `POST /api/projects/:id/activate` — switch the active workspace and restart the Conductor on it.
 - `POST /api/projects/:id/init` — initialize `.citadel/` and `.pearls/` inside a registered workspace.
 
+### 3.9 Custom Agent Roles & Specialized Verifiers
+`agents` in `.citadel/config.json` is not limited to `worker` and `gatekeeper` — Citadel spawns a dedicated pool for every role you define:
+- **`kind`**: `"worker"` (default) or `"gatekeeper"`. Gatekeeper roles run `EvaluatorAgent` (`approve_work`, `reject_work`, `fail_work`) and handle `verify` pearls.
+- **`readOnly`**: When `true` on a worker role (e.g. `architect` or `planner`), disables `write_file`, `edit_file`, and `run_command` while keeping read/search and workflow tools.
+- **Routing:** Target a custom worker in a formula step with `agent = "architect"` (or `pearl.assignee` / `context.role`), and target a specialized verifier with `verifier = "security-gatekeeper"` (or `context.verifier`). Each role automatically loads `.citadel/instructions/role-<name>.md`.
+
+```json
+{
+  "agents": {
+    "architect": {
+      "provider": "anthropic",
+      "model": "claude-opus-5-5",
+      "kind": "worker",
+      "readOnly": true,
+      "minWorkers": 0,
+      "maxWorkers": 1
+    },
+    "security-gatekeeper": {
+      "provider": "anthropic",
+      "model": "claude-sonnet-5-5",
+      "kind": "gatekeeper",
+      "minWorkers": 0,
+      "maxWorkers": 1
+    }
+  }
+}
+```
+
 ---
 
 ## 4. Daemon API & Built-In MCP Server

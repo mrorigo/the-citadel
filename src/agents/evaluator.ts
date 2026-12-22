@@ -1,4 +1,5 @@
 import type { LanguageModel } from "ai";
+import type { AgentRole } from "../config/schema";
 import { type AgentContext, CoreAgent } from "../core/agent";
 import {
     createApproveWorkTool,
@@ -9,8 +10,8 @@ import { runCommandTool } from "../tools/shell";
 import type { PearlsClient } from "../core/pearls";
 
 export class EvaluatorAgent extends CoreAgent {
-    constructor(model?: LanguageModel, pearlsClient?: PearlsClient) {
-        super("gatekeeper", model, pearlsClient);
+    constructor(model?: LanguageModel, pearlsClient?: PearlsClient, role: AgentRole = "gatekeeper") {
+        super(role, model, pearlsClient);
         this.requiresExplicitCompletion = true;
 
         // --- Shell Execution (Static) ---
