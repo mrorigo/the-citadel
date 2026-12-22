@@ -254,10 +254,38 @@ export class ACPRuntime implements WorkerRuntime {
 						raw: update,
 					});
 				} else if (update.sessionUpdate === "plan") {
-					req.onUpdate?.({ kind: "plan", raw: update });
+					const entries = (update as Record<string, any>).entries;
+					const summary = Array.isArray(entries)
+						? `Plan updated (${entries.length} step${entries.length === 1 ? "" : "s"})`
+						: "Plan updated";
+					req.onUpdate?.({ kind: "plan", content: summary, raw: update });
+				} else if (update.sessionUpdate === "config_option_update") {
+					const opts = (update as Record<string, any>).configOptions;
+					const summary = Array.isArray(opts)
+						? `Session: ${opts
+								.filter((o: any) => o?.id && o?.currentValue)
+								.map((o: any) => `${o.id}=${o.currentValue}`)
+								.join(", ")}`
+						: "Session config updated";
+					req.onUpdate?.({ kind: "raw", content: summary });
+				} else if (update.sessionUpdate === "usage_update") {
+					const u = update as Record<string, any>;
+					const used = typeof u.used === "number" ? u.used : 0;
+					const size = typeof u.size === "number" ? u.size : 0;
+					const pct = size > 0 ? Math.round((used / size) * 100) : 0;
+					const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+					req.onUpdate?.({
+						kind: "raw",
+						content: size > 0 ? `Context: ${fmt(used)} / ${fmt(size)} (${pct}%)` : `Context: ${fmt(used)} tokens`,
+					});
+				} else if (update.sessionUpdate === "session_info_update") {
+					const status = (update as Record<string, any>)._meta?.codex?.threadStatus?.type;
+					if (status) {
+						req.onUpdate?.({ kind: "raw", content: `Thread: ${status}` });
+					}
+				} else if (update.sessionUpdate !== "available_commands_update") {
+					req.onUpdate?.({ kind: "raw", content: `Event: ${update.sessionUpdate}` });
 				}
-				// Ignore protocol/telemetry updates (usage_update, config_option_update,
-				// session_info_update, available_commands_update, etc.) in live trace.
 			})
 			.onRequest("session/request_permission", async ({ params }) => {
 				const options = (params.options || []).map((o) => ({
