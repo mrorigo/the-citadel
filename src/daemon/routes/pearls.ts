@@ -1,11 +1,11 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { BrainIndex } from "../core/brain";
-import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
-import type { WorkQueue } from "../core/queue";
-import type { Conductor } from "../services/conductor";
-import type { WorktreeManager } from "../services/worktree-manager";
+import { BrainIndex } from "../../core/brain";
+import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../../core/pearls";
+import type { WorkQueue } from "../../core/queue";
+import type { Conductor } from "../../services/conductor";
+import type { WorktreeManager } from "../../services/worktree-manager";
 
 export interface PearlRouteContext {
 	pearls: PearlsClient;

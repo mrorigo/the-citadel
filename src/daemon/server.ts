@@ -18,7 +18,15 @@ import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
 import { CitadelMcpHandler } from "./mcp-server";
 import { discoverPresetModels } from "./model-discovery";
-import { handlePearlRoutes as dispatchPearlRoutes } from "./pearl-routes";
+import { handlePearlRoutes as dispatchPearlRoutes } from "./routes/pearls";
+import {
+	handleProjectRoutes as dispatchProjectRoutes,
+	handleSystemRoutes as dispatchSystemRoutes,
+} from "./routes/projects";
+import {
+	handleBrainAndFormulaRoutes as dispatchBrainAndFormulaRoutes,
+	handleWorkflowRoutes as dispatchWorkflowRoutes,
+} from "./routes/workflows";
 
 export interface ProjectContextBundle {
 	conductor: Conductor;
@@ -277,87 +285,39 @@ export class DaemonServer {
 		}
 	}
 
+	private getProjectRouteContext() {
+		return {
+			projectRegistry: this.projectRegistry,
+			conductor: this.conductor,
+			getActiveProjectId: () => this.activeProjectId,
+			setActiveProjectId: (id: string | null) => {
+				this.activeProjectId = id;
+			},
+			getBrainRootDir: () => this.brainRootDir,
+			switchProjectContext: (projectPath: string, projectId: string) =>
+				this.switchProjectContext(projectPath, projectId),
+			discoverModels: (preset: string, forceRefresh?: boolean) =>
+				this.discoverModels(preset, forceRefresh),
+			getHealthChecks: () => this.getHealthChecks(),
+			json: (data: unknown, status?: number) => this.json(data, status),
+		};
+	}
+
+	private getWorkflowRouteContext() {
+		return {
+			goalRunner: this.goalRunner,
+			workflowEngine: this.workflowEngine,
+			pearls: this.pearls,
+			conductor: this.conductor,
+			worktrees: this.worktrees,
+			brainRootDir: this.brainRootDir,
+			formulasDir: this.formulasDir,
+			json: (data: unknown, status?: number) => this.json(data, status),
+		};
+	}
+
 	private async handleProjectRoutes(req: Request, path: string, method: string): Promise<Response | null> {
-			// GET /api/projects
-			if (method === "GET" && path === "/api/projects") {
-				return this.json({
-					activeProjectId: this.activeProjectId,
-					projects: this.projectRegistry.list(),
-				});
-			}
-
-			// POST /api/projects
-			if (method === "POST" && path === "/api/projects") {
-				const body = (await req.json()) as { path?: string; name?: string };
-				if (!body.path?.trim()) {
-					return this.json({ error: "Missing required field: path" }, 400);
-				}
-				const project = this.projectRegistry.register(body.path.trim(), body.name);
-				return this.json({ project }, 201);
-			}
-
-			// POST /api/projects/:id/select
-			const selectProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/select$/);
-			if (method === "POST" && selectProjectMatch?.[1]) {
-				const id = decodeURIComponent(selectProjectMatch[1]);
-				const project = this.projectRegistry.get(id);
-				if (!project) {
-					return this.json({ error: `Project not found: ${id}` }, 404);
-				}
-				await this.switchProjectContext(project.path, project.id);
-				return this.json({ activeProjectId: project.id, project });
-			}
-
-			// POST /api/projects/:id/init
-			const initProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/init$/);
-			if (method === "POST" && initProjectMatch?.[1]) {
-				const id = decodeURIComponent(initProjectMatch[1]);
-				const project = this.projectRegistry.get(id);
-				if (!project) {
-					return this.json({ error: `Project not found: ${id}` }, 404);
-				}
-				const bootstrapScript = process.env.CITADEL_BOOTSTRAP_SCRIPT;
-				if (bootstrapScript && existsSync(bootstrapScript)) {
-					const res = spawnSync("bash", [bootstrapScript, project.path, "none"], {
-						encoding: "utf-8",
-					});
-					if (res.status !== 0) {
-						return this.json(
-							{ error: (res.stderr || res.stdout || "Bootstrap failed").trim() },
-							500,
-						);
-					}
-				} else {
-					await mkdir(join(project.path, ".citadel", "formulas"), { recursive: true });
-					const res = spawnSync("prl", ["init"], {
-						cwd: project.path,
-						encoding: "utf-8",
-					});
-					if (res.status !== 0) {
-						return this.json(
-							{ error: (res.stderr || res.stdout || "prl init failed").trim() },
-							500,
-						);
-					}
-				}
-				await this.switchProjectContext(project.path, project.id);
-				return this.json({ initialized: true, project });
-			}
-
-			// DELETE /api/projects/:id
-			const deleteProjectMatch = path.match(/^\/api\/projects\/([^/]+)$/);
-			if (method === "DELETE" && deleteProjectMatch?.[1]) {
-				const id = decodeURIComponent(deleteProjectMatch[1]);
-				const removed = this.projectRegistry.remove(id);
-				if (removed && this.activeProjectId === id) {
-					if (this.conductor.getStatus().running) {
-						await this.conductor.stop();
-					}
-					this.activeProjectId = null;
-				}
-				return this.json({ removed, id }, removed ? 200 : 404);
-			}
-			return null;
+		return dispatchProjectRoutes(this.getProjectRouteContext(), req, path, method);
 	}
 
 	private async handleSystemRoutes(
@@ -366,70 +326,7 @@ export class DaemonServer {
 		path: string,
 		method: string,
 	): Promise<Response | null> {
-			// GET /api/config (raw .citadel/config.json preserving ${ENV_VAR} placeholders)
-			if (method === "GET" && path === "/api/config") {
-				const configPath = join(this.brainRootDir, ".citadel", "config.json");
-				if (!existsSync(configPath)) {
-					return this.json({ exists: false, path: configPath, config: null });
-				}
-				const raw = await readFile(configPath, "utf-8");
-				return this.json({ exists: true, path: configPath, config: JSON.parse(raw) });
-			}
-
-			// PUT /api/config (validates against ConfigSchema, writes .citadel/config.json, reloads)
-			if (method === "PUT" && path === "/api/config") {
-				const body = (await req.json()) as { config?: Record<string, unknown> };
-				if (!body.config || typeof body.config !== "object") {
-					return this.json({ error: "Missing required object field: config" }, 400);
-				}
-				const parsed = ConfigSchema.safeParse(body.config);
-				if (!parsed.success) {
-					return this.json(
-						{ error: "Invalid configuration", details: parsed.error.flatten() },
-						400,
-					);
-				}
-				const configPath = join(this.brainRootDir, ".citadel", "config.json");
-				await mkdir(join(this.brainRootDir, ".citadel"), { recursive: true });
-				await writeFile(configPath, `${JSON.stringify(body.config, null, 2)}\n`, "utf-8");
-				resetConfig();
-				if (this.activeProjectId) {
-					await this.switchProjectContext(this.brainRootDir, this.activeProjectId);
-				}
-				return this.json({ saved: true, path: configPath });
-			}
-
-			// GET /api/models?preset=<acpPreset>
-			if (method === "GET" && path === "/api/models") {
-				const preset = url.searchParams.get("preset") || "";
-				const forceRefresh = url.searchParams.get("refresh") === "1";
-				const models = preset ? this.discoverModels(preset, forceRefresh) : [];
-				return this.json({ preset, models });
-			}
-
-			// GET /api/health
-			if (method === "GET" && path === "/api/health") {
-				return this.json({
-					status: "ok",
-					conductor: this.conductor.getStatus(),
-					checks: this.getHealthChecks(),
-					timestamp: new Date().toISOString(),
-				});
-			}
-
-			// POST /api/conductor/start | /stop
-			if (method === "POST" && path === "/api/conductor/start") {
-				if (this.activeProjectId === null && !existsSync(join(this.brainRootDir, ".pearls"))) {
-					return this.json({ error: "Select or add a workspace before starting the engine." }, 400);
-				}
-				await this.conductor.start();
-				return this.json({ status: "started", conductor: this.conductor.getStatus() });
-			}
-			if (method === "POST" && path === "/api/conductor/stop") {
-				await this.conductor.stop();
-				return this.json({ status: "stopped", conductor: this.conductor.getStatus() });
-			}
-			return null;
+		return dispatchSystemRoutes(this.getProjectRouteContext(), req, url, path, method);
 	}
 
 	private async handlePearlRoutes(
@@ -460,64 +357,7 @@ export class DaemonServer {
 		path: string,
 		method: string,
 	): Promise<Response | null> {
-			// GET /api/goals
-			if (method === "GET" && path === "/api/goals") {
-				const goals = await this.goalRunner.listGoals();
-				return this.json({ goals });
-			}
-
-			// POST /api/goals
-			if (method === "POST" && path === "/api/goals") {
-				const body = (await req.json()) as CreateGoalRequest;
-				const created = await this.goalRunner.createGoal(body);
-				this.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
-				return this.json(created, 201);
-			}
-
-			// POST /api/molecules
-			if (method === "POST" && path === "/api/molecules") {
-				const body = (await req.json()) as {
-					formula: string;
-					vars?: Record<string, string>;
-					parentContextId?: string;
-					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
-					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
-					model?: string;
-				};
-				if (!body.formula) {
-					return this.json({ error: "Missing required field: formula" }, 400);
-				}
-				await this.workflowEngine.init();
-				const moleculeId = await this.workflowEngine.instantiateFormula(
-					body.formula,
-					body.vars || {},
-					body.parentContextId,
-				);
-
-				if (body.runtime || body.acpPreset || body.model) {
-					const override = {
-						runtime: body.runtime,
-						acpPreset: body.acpPreset,
-						model: body.model,
-					};
-					const allPearls = await this.pearls.getAll();
-					const targets = allPearls.filter(
-						(p) => p.id === moleculeId || p.parent === moleculeId,
-					);
-					for (const p of targets) {
-						await this.pearls.update(p.id, {
-							context: {
-								...(p.context || {}),
-								runtime_override: override,
-							},
-						});
-					}
-				}
-
-				this.conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula: body.formula });
-				return this.json({ moleculeId }, 201);
-			}
-			return null;
+		return dispatchWorkflowRoutes(this.getWorkflowRouteContext(), req, path, method);
 	}
 
 	private async handleBrainAndFormulaRoutes(
@@ -525,83 +365,7 @@ export class DaemonServer {
 		path: string,
 		method: string,
 	): Promise<Response | null> {
-			// GET /api/brain
-			if (method === "GET" && path === "/api/brain") {
-				const brain = new BrainIndex(this.brainRootDir);
-				try {
-					return this.json({ entries: brain.listEntries() });
-				} finally {
-					brain.close();
-				}
-			}
-
-			// PUT /api/brain/:kind/:slug
-			const brainMatch = path.match(/^\/api\/brain\/(concepts|decisions)\/([^/]+)$/);
-			if (method === "PUT" && brainMatch?.[1] && brainMatch[2]) {
-				const kind = brainMatch[1] as BrainKind;
-				const slug = decodeURIComponent(brainMatch[2]);
-				if (!FORMULA_NAME_REGEX.test(slug)) {
-					return this.json({ error: "Invalid brain slug" }, 400);
-				}
-				const body = (await req.json()) as { content: string };
-				if (typeof body.content !== "string") {
-					return this.json({ error: "Missing required string field: content" }, 400);
-				}
-				const brain = new BrainIndex(this.brainRootDir);
-				try {
-					brain.writeEntry(kind, slug, body.content);
-					return this.json({ kind, slug, saved: true });
-				} finally {
-					brain.close();
-				}
-			}
-
-			// GET /api/worktrees
-			if (method === "GET" && path === "/api/worktrees") {
-				return this.json({ worktrees: this.worktrees ? this.worktrees.list() : [] });
-			}
-
-			// GET /api/formulas (3-tier layered: builtin -> user -> project)
-			if (method === "GET" && path === "/api/formulas") {
-				const byName = new Map<
-					string,
-					{ name: string; content: string; source: "builtin" | "user" | "project" }
-				>();
-				const layers = new FormulaRegistry(this.formulasDir).getSearchLayers();
-				for (const layer of layers) {
-					const files = await readdir(layer.dir);
-					for (const file of files) {
-						if (!file.endsWith(".toml")) continue;
-						const name = file.replace(/\.toml$/, "");
-						const content = await readFile(join(layer.dir, file), "utf-8");
-						byName.set(name, { name, content, source: layer.source });
-					}
-				}
-				const formulas = Array.from(byName.values()).sort((a, b) =>
-					a.name.localeCompare(b.name),
-				);
-				return this.json({ formulas });
-			}
-
-			// PUT /api/formulas/:name
-			const formulaMatch = path.match(/^\/api\/formulas\/([^/]+)$/);
-			if (method === "PUT" && formulaMatch?.[1]) {
-				const name = decodeURIComponent(formulaMatch[1]);
-				if (!FORMULA_NAME_REGEX.test(name)) {
-					return this.json({ error: "Invalid formula name (alphanumeric, -, _ only)" }, 400);
-				}
-				const body = (await req.json()) as { content: string };
-				if (typeof body.content !== "string") {
-					return this.json({ error: "Missing required string field: content" }, 400);
-				}
-				await mkdir(this.formulasDir, { recursive: true });
-				const filePath = join(this.formulasDir, `${name}.toml`);
-				await writeFile(filePath, body.content, "utf-8");
-				await getFormulaRegistry().loadAll?.().catch(() => {});
-				return this.json({ name, saved: true });
-			}
-
-			return null;
+		return dispatchBrainAndFormulaRoutes(this.getWorkflowRouteContext(), req, path, method);
 	}
 
 	private async handleStatic(url: URL): Promise<Response> {
