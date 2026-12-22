@@ -754,17 +754,25 @@ export class DaemonServer {
 				return this.json({ worktrees: this.worktrees ? this.worktrees.list() : [] });
 			}
 
-			// GET /api/formulas
+			// GET /api/formulas (3-tier layered: builtin -> user -> project)
 			if (method === "GET" && path === "/api/formulas") {
-				const formulas: Array<{ name: string; content: string }> = [];
-				if (existsSync(this.formulasDir)) {
-					const files = await readdir(this.formulasDir);
+				const byName = new Map<
+					string,
+					{ name: string; content: string; source: "builtin" | "user" | "project" }
+				>();
+				const layers = new FormulaRegistry(this.formulasDir).getSearchLayers();
+				for (const layer of layers) {
+					const files = await readdir(layer.dir);
 					for (const file of files) {
 						if (!file.endsWith(".toml")) continue;
-						const content = await readFile(join(this.formulasDir, file), "utf-8");
-						formulas.push({ name: file.replace(/\.toml$/, ""), content });
+						const name = file.replace(/\.toml$/, "");
+						const content = await readFile(join(layer.dir, file), "utf-8");
+						byName.set(name, { name, content, source: layer.source });
 					}
 				}
+				const formulas = Array.from(byName.values()).sort((a, b) =>
+					a.name.localeCompare(b.name),
+				);
 				return this.json({ formulas });
 			}
 

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import toml from "@iarna/toml";
 import { z } from "zod";
@@ -58,15 +59,33 @@ export class FormulaRegistry {
 		this.basePath = basePath || resolve(process.cwd(), ".citadel/formulas");
 	}
 
-	async loadAll(): Promise<void> {
-		if (!existsSync(this.basePath)) {
-			return;
+	/**
+	 * Ordered lowest -> highest priority so project overrides user overrides built-in.
+	 */
+	public getSearchLayers(): Array<{ dir: string; source: "builtin" | "user" | "project" }> {
+		const layers: Array<{ dir: string; source: "builtin" | "user" | "project" }> = [];
+		const defaultDir = process.env.SISYPHUS_DEFAULT_FORMULAS_DIR;
+		if (defaultDir && existsSync(defaultDir)) {
+			layers.push({ dir: resolve(defaultDir), source: "builtin" });
 		}
+		const userDir = join(homedir(), ".sisyphus", "formulas");
+		if (existsSync(userDir)) {
+			layers.push({ dir: resolve(userDir), source: "user" });
+		}
+		if (existsSync(this.basePath)) {
+			layers.push({ dir: resolve(this.basePath), source: "project" });
+		}
+		return layers;
+	}
 
-		const files = await readdir(this.basePath);
-		for (const file of files) {
-			if (file.endsWith(".toml")) {
-				await this.loadFormula(join(this.basePath, file));
+	async loadAll(): Promise<void> {
+		this.formulas.clear();
+		for (const layer of this.getSearchLayers()) {
+			const files = await readdir(layer.dir);
+			for (const file of files) {
+				if (file.endsWith(".toml")) {
+					await this.loadFormula(join(layer.dir, file));
+				}
 			}
 		}
 	}
