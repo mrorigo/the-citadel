@@ -353,6 +353,10 @@ export class CitadelMcpHandler {
 				const pearlId = String(args.pearlId);
 				const summary = String(args.summary || "Work submitted via MCP");
 				const output = args.output !== undefined ? args.output : { summary };
+				const current = await pearls.get(pearlId);
+				if (current.status === "open") {
+					await pearls.update(pearlId, { status: "in_progress" });
+				}
 				const updated = await pearls.update(pearlId, {
 					status: "verify",
 					output,
