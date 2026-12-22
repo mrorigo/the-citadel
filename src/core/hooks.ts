@@ -8,6 +8,7 @@ export class Hook {
 	private handler: TicketHandler;
 	private pollingInterval: number = 1000;
 	private isRunning: boolean = false;
+	private activeTicketId: string | null = null;
 	private heartbeatTimer: Timer | null = null;
 
 	private role: string;
@@ -25,6 +26,10 @@ export class Hook {
 		this.handler = handler;
 		this.queue = queue || getQueue();
 		this.maxRetries = maxRetries;
+	}
+
+	isBusy(): boolean {
+		return this.activeTicketId !== null;
 	}
 
 	start() {
@@ -69,6 +74,7 @@ export class Hook {
 		if (!ticket) return false; // No work
 
 		// 2. Start heartbeat
+		this.activeTicketId = ticket.id;
 		this.startHeartbeat(ticket.id);
 
 		try {
@@ -82,6 +88,7 @@ export class Hook {
 			// 5. Mark failed with maxRetries limit
 			this.queue.fail(ticket.id, false, this.maxRetries);
 		} finally {
+			this.activeTicketId = null;
 			this.stopHeartbeat();
 		}
 

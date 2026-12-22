@@ -45,6 +45,9 @@ export class WorktreeManager {
 	}
 
 	private init(): void {
+		this.db.run("PRAGMA journal_mode = WAL");
+		this.db.run("PRAGMA busy_timeout = 5000");
+
 		this.db.run(`
 			CREATE TABLE IF NOT EXISTS worktrees (
 				molecule_id TEXT PRIMARY KEY,

@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-22
 
+### Added
+- **Native Daemon API & Built-In MCP Server**: `citadel daemon` serves a Bun HTTP/WebSocket API (`/api/*`, `/ws`, multi-workspace `/api/projects`, `/api/config`, `/api/models`), optional static UI (`--static-dir`), and a Streamable HTTP MCP server (`POST /mcp`) plus `citadel mcp-stdio` bridge.
+- **Unified Pluggable Runtimes (`WorkerRuntime`)**:
+  - `ACPRuntime` (`@agentclientprotocol/sdk`) supporting `claude-code`, `codex` (`@agentclientprotocol/codex-acp`), `gemini`, `opencode`, and `ollama-opencode` (`ollama launch -y opencode -- acp`), with `session/load` resume, `session/set_config_option` model/effort overrides, and `session/request_permission` fences.
+  - Upgraded `AISDKRuntime` with built-in worktree-scoped FS & search tools (`read_file`, `write_file`, `edit_file`, `list_files`, `grep_search`), live `onUpdate` streaming, `AbortSignal`, and `.citadel/sessions/` resume.
+  - `DockerSandboxRuntime` for ephemeral worktree-confined `lightsOut` execution.
+- **Worktrees, Goals, Brain & Autonomy Fences**: `WorktreeManager`, `GitHubWatcher`, `GoalRunner`, SQLite FTS5 `BrainIndex` (`.citadel/brain/`), `ask_decision` / `needs_human` FSM, diff-size fences (`maxFilesChanged`, `maxLinesChanged`), and Gatekeeper rejection-loop escalation (`maxRejections`).
+- **3-Tier Resolution & JSON Config**: Migrated configuration to `.citadel/config.json` with `${ENV_VAR}` interpolation, unified `agents.<role>` pool/retry settings, and 3-tier fallback for both formulas and instructions (`project > ~/.citadel > built-in`).
+- **Open-Source Readiness**: Added MIT `LICENSE`, GitHub Actions CI (`tsc`, `biome`, `bun test`, `slop-gate`), and rewritten `wiki/USER-GUIDE.md`.
+
+### Fixed
+- **Multi-Worker Concurrency Hardening**: Prevented `WorkerPool` from starting workers before `Conductor.start()` or killing busy workers during scale-down, enabled SQLite `WAL` + `busy_timeout`, deduplicated active `(pearl_id, target_role)` queue enqueues, and serialized mutating `prl` CLI calls via an in-process write mutex.
+- **Worktree Isolation in `run_command`**: Fixed `toolContext` parameter alignment so shell commands execute inside `workspacePath` and respect `AbortSignal`.
 
 ## [0.9.0] - 2026-04-10
 

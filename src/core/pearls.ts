@@ -121,6 +121,7 @@ export interface CreateOptions {
 export class PearlsClient {
     private basePath: string;
     private binary: string;
+    private writeQueue: Promise<void> = Promise.resolve();
 
     constructor(basePath?: string, binary?: string) {
         let config: CitadelConfig | null = null;
@@ -133,22 +134,58 @@ export class PearlsClient {
         this.binary = binary || config?.pearls?.binary || "prl";
     }
 
+    private static readonly MUTATING_COMMANDS = new Set([
+        "init",
+        "create",
+        "update",
+        "close",
+        "link",
+        "unlink",
+        "comments",
+        "meta",
+        "sync",
+        "compact",
+    ]);
+
+    private async withWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+        let release!: () => void;
+        const next = new Promise<void>((resolve) => {
+            release = resolve;
+        });
+        const prev = this.writeQueue;
+        this.writeQueue = prev.then(() => next);
+        await prev;
+        try {
+            return await fn();
+        } finally {
+            release();
+        }
+    }
+
     async runCommand(args: string[]): Promise<string> {
         // Determine CWD: The folder containing .pearls folder, or the basePath itself if it is the root
         const cwd = this.basePath.endsWith(".pearls")
             ? resolve(this.basePath, "..")
             : this.basePath;
 
-        try {
-            const { stdout, stderr } = await this.execute(this.binary, args, cwd);
-            if (stderr && !stdout && !stderr.includes("warning")) {
-                // Some tools print info to stderr?
+        const exec = async () => {
+            try {
+                const { stdout, stderr } = await this.execute(this.binary, args, cwd);
+                if (stderr && !stdout && !stderr.includes("warning")) {
+                    // Some tools print info to stderr?
+                }
+                return stdout.trim();
+            } catch (error: unknown) {
+                const err = error as Error;
+                throw new Error(`Pearls command failed: ${this.binary} ${args.join(" ")}\n${err.message}`);
             }
-            return stdout.trim();
-        } catch (error: unknown) {
-            const err = error as Error;
-            throw new Error(`Pearls command failed: ${this.binary} ${args.join(" ")}\n${err.message}`);
+        };
+
+        const subcommand = args[0] || "";
+        if (PearlsClient.MUTATING_COMMANDS.has(subcommand)) {
+            return this.withWriteLock(exec);
         }
+        return exec();
     }
 
     async init(): Promise<void> {

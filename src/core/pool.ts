@@ -4,6 +4,7 @@ import { logger } from "./logger";
 interface PoolItem {
 	start?: () => Promise<void> | void;
 	stop?: () => void;
+	isBusy?: () => boolean;
 }
 
 export class WorkerPool extends EventEmitter {
@@ -12,6 +13,11 @@ export class WorkerPool extends EventEmitter {
 	private role: string;
 	public size: number;
 	private factory: (id: string) => PoolItem;
+	private running = false;
+
+	private isWorkerBusy(worker: PoolItem): boolean {
+		return worker.isBusy ? worker.isBusy() : this.busyWorkers.has(worker);
+	}
 
 	constructor(role: string, factory: (id: string) => PoolItem, size = 1) {
 		super();
@@ -47,12 +53,11 @@ export class WorkerPool extends EventEmitter {
 				this.addWorker();
 			}
 		} else {
-			// Scale Down (Graceful)
-			const removeCount = this.size - targetSize;
+			// Scale Down (Graceful — never stop actively executing workers)
+			const removeCount = this.workers.length - targetSize;
 			let removed = 0;
 
-			// Remove idle workers first
-			const idleWorkers = this.workers.filter((w) => !this.busyWorkers.has(w));
+			const idleWorkers = this.workers.filter((w) => !this.isWorkerBusy(w));
 			while (removed < removeCount && idleWorkers.length > 0) {
 				const worker = idleWorkers.pop();
 				if (worker) {
@@ -62,7 +67,7 @@ export class WorkerPool extends EventEmitter {
 			}
 		}
 
-		this.size = targetSize;
+		this.size = this.workers.length;
 	}
 
 	private addWorker() {
@@ -70,8 +75,8 @@ export class WorkerPool extends EventEmitter {
 		const worker = this.factory(id);
 		this.workers.push(worker);
 
-		// If worker has start method, call it
-		if (worker && typeof worker.start === "function") {
+		// Only start newly added workers if the pool has been started
+		if (this.running && worker && typeof worker.start === "function") {
 			try {
 				const res = worker.start();
 				if (res instanceof Promise) {
@@ -119,7 +124,7 @@ export class WorkerPool extends EventEmitter {
 
 	// Add start method required by Conductor
 	start() {
-		// If workers need explicit starting
+		this.running = true;
 		for (const worker of this.workers) {
 			if (worker && typeof worker.start === "function") {
 				const res = worker.start();
@@ -133,6 +138,7 @@ export class WorkerPool extends EventEmitter {
 	}
 
 	stop() {
+		this.running = false;
 		for (const worker of this.workers) {
 			if (worker && typeof worker.stop === "function") {
 				worker.stop();
@@ -140,14 +146,16 @@ export class WorkerPool extends EventEmitter {
 		}
 		this.workers = [];
 		this.busyWorkers.clear();
+		this.size = 0;
 		this.emit("stopped");
 	}
 
 	get status() {
+		const busy = this.workers.filter((w) => this.isWorkerBusy(w)).length;
 		return {
 			total: this.workers.length,
-			busy: this.busyWorkers.size,
-			idle: this.workers.length - this.busyWorkers.size,
+			busy,
+			idle: this.workers.length - busy,
 		};
 	}
 }

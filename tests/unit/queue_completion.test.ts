@@ -1,21 +1,31 @@
 
-import { describe, it, expect, beforeEach, afterAll } from 'bun:test';
+import { describe, it, expect, beforeEach, afterEach, afterAll } from 'bun:test';
 import { WorkQueue } from '../../src/core/queue';
 import { unlinkSync, existsSync } from 'node:fs';
 
 const DB_PATH = '.citadel/test_queue_completion.sqlite';
 
+function cleanupDb() {
+    for (const suffix of ['', '-wal', '-shm']) {
+        if (existsSync(`${DB_PATH}${suffix}`)) unlinkSync(`${DB_PATH}${suffix}`);
+    }
+}
+
 describe('WorkQueue Completion Persistence', () => {
     let queue: WorkQueue;
 
     beforeEach(() => {
-        if (existsSync(DB_PATH)) unlinkSync(DB_PATH);
+        cleanupDb();
         queue = new WorkQueue(DB_PATH);
     });
 
-    afterAll(() => {
+    afterEach(() => {
         if (queue) queue.close();
-        if (existsSync(DB_PATH)) unlinkSync(DB_PATH);
+        cleanupDb();
+    });
+
+    afterAll(() => {
+        cleanupDb();
     });
 
     it('should preserve existing output if completed with undefined', () => {

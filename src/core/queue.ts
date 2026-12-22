@@ -50,6 +50,9 @@ export class WorkQueue {
 	}
 
 	private init() {
+		this.db.run("PRAGMA journal_mode = WAL");
+		this.db.run("PRAGMA busy_timeout = 5000");
+
 		this.db.run(`
       CREATE TABLE IF NOT EXISTS tickets (
         id TEXT PRIMARY KEY,
@@ -100,17 +103,31 @@ export class WorkQueue {
 		const id = crypto.randomUUID();
 		const now = Date.now();
 
-		// Default to worker/priority 1 if mission
+		// Default to worker/priority 1 if missing
 		const finalPriority = priority ?? 1;
 		const finalRole = targetRole ?? "worker";
 
-		this.db.run(
-			`
+		const tx = this.db.transaction(() => {
+			const existing = this.db
+				.query(
+					`SELECT id FROM tickets WHERE pearl_id = ? AND target_role = ? AND status IN ('queued', 'processing') LIMIT 1`,
+				)
+				.get(pearlId, finalRole) as { id: string } | null;
+			if (existing) {
+				logger.debug(
+					`[Queue] Skipping duplicate enqueue for ${pearlId} (role: ${finalRole}, active ticket: ${existing.id})`,
+				);
+				return;
+			}
+			this.db.run(
+				`
       INSERT INTO tickets (id, pearl_id, status, priority, target_role, created_at, retry_count)
       VALUES (?, ?, 'queued', ?, ?, ?, 0)
     `,
-			[id, pearlId, finalPriority, finalRole, now],
-		);
+				[id, pearlId, finalPriority, finalRole, now],
+			);
+		});
+		tx();
 	}
 
 	/**
