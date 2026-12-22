@@ -101,11 +101,9 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 		const config = ConfigSchema.parse({
 			providers: { ollama: { baseURL: "http://localhost:11434/v1", apiKey: "ollama" } },
 			agents: {
-				worker: { provider: "ollama", model: "test" },
-				gatekeeper: { provider: "ollama", model: "test" },
+				worker: { provider: "ollama", model: "test", minWorkers: 0, maxWorkers: 1 },
+				gatekeeper: { provider: "ollama", model: "test", minWorkers: 0, maxWorkers: 1 },
 			},
-			worker: { min_workers: 0, max_workers: 1 },
-			gatekeeper: { min_workers: 0, max_workers: 1 },
 			pearls: { path: ".pearls", binary: "prl", autoSync: false },
 		});
 		conductor = new Conductor(pearls as unknown as PearlsClient, queue, config);

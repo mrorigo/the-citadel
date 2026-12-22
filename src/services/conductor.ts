@@ -71,7 +71,7 @@ export class Conductor extends EventEmitter {
 		// @ts-expect-error
 		logger.info(`[Conductor] Queue DB: ${this.queue.db?.filename}`);
 		logger.info(
-			`[Conductor] Config: min_workers=${this.config.worker.min_workers}`,
+			`[Conductor] Config: minWorkers=${this.config.agents.worker?.minWorkers ?? 1}`,
 		);
 
 		// Initialize Specialized Worker Pools
@@ -278,9 +278,9 @@ export class Conductor extends EventEmitter {
 							}
 						},
 						this.queue,
-						this.config.worker.maxRetries,
+						this.config.agents[role]?.maxRetries ?? 3,
 					),
-				this.config.worker.min_workers,
+				this.config.agents[role]?.minWorkers ?? 1,
 			);
 			this.pools.set(role, pool);
 		}
@@ -361,9 +361,9 @@ export class Conductor extends EventEmitter {
 						}
 					},
 					this.queue,
-					3,
-				), // Default 3 retries for gatekeeper
-			this.config.gatekeeper.min_workers,
+					this.config.agents.gatekeeper?.maxRetries ?? 3,
+				),
+			this.config.agents.gatekeeper?.minWorkers ?? 1,
 		);
 	}
 
@@ -599,7 +599,7 @@ export class Conductor extends EventEmitter {
 				// Skip container/epic pearls - they are for organizational purposes only
 				if (fresh.type === "epic") {
 					// Check for Auto-Close
-					if (this.config.gatekeeper.auto_close_epics) {
+					if (this.config.agents.gatekeeper?.autoCloseEpics) {
 						// 1. Get explicit blockers
 						const blockers = fresh.blockers || [];
 
@@ -820,23 +820,25 @@ export class Conductor extends EventEmitter {
 	private async scalePools() {
 		// Scale Workers per pool
 		for (const [role, pool] of this.pools.entries()) {
+			const roleCfg = this.config.agents[role];
 			const pending = this.queue.getPendingCount(role);
-			let target = Math.ceil(pending * this.config.worker.load_factor);
-			target = Math.max(
-				this.config.worker.min_workers,
-				Math.min(target, this.config.worker.max_workers),
-			);
+			const loadFactor = roleCfg?.loadFactor ?? 1.0;
+			const minWorkers = roleCfg?.minWorkers ?? 1;
+			const maxWorkers = roleCfg?.maxWorkers ?? 5;
+			let target = Math.ceil(pending * loadFactor);
+			target = Math.max(minWorkers, Math.min(target, maxWorkers));
 			await pool.resize(target);
 		}
 
 		// Scale Gatekeepers
+		const gkCfg = this.config.agents.gatekeeper;
 		const gatekeeperPending = this.queue.getPendingCount("gatekeeper");
 		let targetGatekeepers = Math.ceil(
-			gatekeeperPending * this.config.gatekeeper.load_factor,
+			gatekeeperPending * (gkCfg?.loadFactor ?? 1.0),
 		);
 		targetGatekeepers = Math.max(
-			this.config.gatekeeper.min_workers,
-			Math.min(targetGatekeepers, this.config.gatekeeper.max_workers),
+			gkCfg?.minWorkers ?? 1,
+			Math.min(targetGatekeepers, gkCfg?.maxWorkers ?? 5),
 		);
 
 		await this.gatekeeperPool.resize(targetGatekeepers);

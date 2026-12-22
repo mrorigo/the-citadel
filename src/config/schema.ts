@@ -35,6 +35,11 @@ export const ConfigSchema = z.object({
 			effort: z.enum(["low", "medium", "high"]).optional(),
 			mcpTools: z.array(z.string()).optional(),
 			mcpResources: z.record(z.string(), z.array(z.string())).optional(),
+			minWorkers: z.number().default(1),
+			maxWorkers: z.number().default(5),
+			loadFactor: z.number().default(1.0),
+			maxRetries: z.number().default(3),
+			autoCloseEpics: z.boolean().default(false),
 		}),
 	),
 
@@ -55,29 +60,6 @@ export const ConfigSchema = z.object({
 				}),
 		)
 		.optional(),
-
-	worker: z.object({
-		timeout: z.number().default(300),
-		maxRetries: z.number().default(3),
-		costLimit: z.number().default(1.0),
-		min_workers: z.number().default(1),
-		max_workers: z.number().default(5),
-		load_factor: z.number().default(1.0),
-	}),
-
-	gatekeeper: z
-		.object({
-			min_workers: z.number().default(1),
-			max_workers: z.number().default(5),
-			load_factor: z.number().default(1.0),
-			auto_close_epics: z.boolean().default(false),
-		})
-		.default({
-			min_workers: 1,
-			max_workers: 3,
-			load_factor: 1.0,
-			auto_close_epics: false,
-		}),
 
 	pearls: z.object({
 		path: z.string().default(".pearls"),

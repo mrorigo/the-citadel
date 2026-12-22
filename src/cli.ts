@@ -65,36 +65,19 @@ export default {
         },
     },
     agents: {
-        worker: { 
-            provider: 'ollama', 
+        worker: {
+            provider: 'ollama',
             model: 'llama3:8b',
-            mcpTools: ['filesystem:*']
+            minWorkers: 1,
+            maxWorkers: 5,
+            maxRetries: 3,
         },
-        gatekeeper: { 
-            provider: 'ollama', 
+        gatekeeper: {
+            provider: 'ollama',
             model: 'llama3:8b',
-            mcpTools: ['filesystem:read_text_file', 'filesystem:list_directory']
+            minWorkers: 1,
+            maxWorkers: 5,
         },
-
-    },
-    mcpServers: {
-        filesystem: {
-            command: 'npx',
-            args: ['-y', '@modelcontextprotocol/server-filesystem'],
-        },
-    },
-    worker: {
-        timeout: 300,
-        maxRetries: 3,
-        costLimit: 1.00,
-        min_workers: 1,
-        max_workers: 5,
-        load_factor: 1.0,
-    },
-    gatekeeper: {
-        min_workers: 1,
-        max_workers: 5,
-        load_factor: 1.0,
     },
     pearls: {
         path: '.pearls',
