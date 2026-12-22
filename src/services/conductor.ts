@@ -175,7 +175,10 @@ export class Conductor extends EventEmitter {
 
 								// Injection: Retry Reminder
 								if (ticket.retry_count > 0) {
-									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off and ensure you use 'submit_work' once finished. Check the logs and current state to avoid repeating work.`;
+									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off. Check the logs and current state to avoid repeating work.`;
+								}
+								if (runtime.name === "acp") {
+									prompt += `\n\n## Runtime Completion Note (ACP)\nWhen your changes are complete and verified, simply respond with a concise summary of your work — Citadel will automatically submit it for Gatekeeper verification. Do NOT loop trying to call \`submit_work\`, \`approve_work\`, \`reject_work\`, or \`fail_work\` if they are not in your available tool list.`;
 								}
 
 								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)

@@ -198,6 +198,10 @@ export class ACPRuntime implements WorkerRuntime {
 							if (typeof text === "string" && text.trim()) textParts.push(text.trim());
 						}
 					}
+					// Skip noisy intermediate in_progress frames with no output text
+					if (update.status === "in_progress" && textParts.length === 0) {
+						return;
+					}
 					const locPath = Array.isArray(rawUpdate.locations)
 						? rawUpdate.locations[0]?.path
 						: undefined;
