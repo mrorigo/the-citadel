@@ -303,6 +303,12 @@ export class Conductor extends EventEmitter {
 						},
 						this.queue,
 						this.config.agents[role]?.maxRetries ?? 3,
+						(ticket, outcome) => {
+							this.emitEvent(
+								outcome === "completed" ? "ticket:completed" : "ticket:failed",
+								{ ticketId: ticket.id, pearlId: ticket.pearl_id, role },
+							);
+						},
 					),
 				this.config.agents[role]?.minWorkers ?? 1,
 			);
@@ -327,6 +333,11 @@ export class Conductor extends EventEmitter {
 						gkRole,
 						async (ticket) => {
 							logger.info(`[${gkRole}] Verifying ${ticket.pearl_id}`, {
+								pearlId: ticket.pearl_id,
+								role: gkRole,
+							});
+							this.emitEvent("ticket:started", {
+								ticketId: ticket.id,
 								pearlId: ticket.pearl_id,
 								role: gkRole,
 							});
@@ -380,6 +391,11 @@ export class Conductor extends EventEmitter {
 										labels: [...(finalPearl.labels || []), "evaluator-incomplete"],
 									});
 									// Note: We keep it in 'verify' so it can be re-evaluated
+								} else {
+									this.emitEvent("pearl:updated", {
+										pearlId: ticket.pearl_id,
+										pearl: finalPearl,
+									});
 								}
 							} catch (error) {
 								// Agent crashed - keep in verify for retry
@@ -395,6 +411,12 @@ export class Conductor extends EventEmitter {
 						},
 						this.queue,
 						gkCfg?.maxRetries ?? 3,
+						(ticket, outcome) => {
+							this.emitEvent(
+								outcome === "completed" ? "ticket:completed" : "ticket:failed",
+								{ ticketId: ticket.id, pearlId: ticket.pearl_id, role: gkRole },
+							);
+						},
 					),
 				gkCfg?.minWorkers ?? 1,
 			);

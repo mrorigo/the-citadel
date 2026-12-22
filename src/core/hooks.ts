@@ -1,11 +1,13 @@
 import { getQueue, type Ticket, type WorkQueue } from "./queue";
 
 export type TicketHandler = (ticket: Ticket) => Promise<unknown>;
+export type TicketSettledCallback = (ticket: Ticket, outcome: "completed" | "failed") => void;
 
 export class Hook {
 	private agentId: string;
 	private queue: WorkQueue;
 	private handler: TicketHandler;
+	private onSettled?: TicketSettledCallback;
 	private pollingInterval: number = 1000;
 	private isRunning: boolean = false;
 	private activeTicketId: string | null = null;
@@ -20,12 +22,14 @@ export class Hook {
 		handler: TicketHandler,
 		queue?: WorkQueue,
 		maxRetries: number = 10,
+		onSettled?: TicketSettledCallback,
 	) {
 		this.agentId = agentId;
 		this.role = role;
 		this.handler = handler;
 		this.queue = queue || getQueue();
 		this.maxRetries = maxRetries;
+		this.onSettled = onSettled;
 	}
 
 	isBusy(): boolean {
@@ -77,6 +81,7 @@ export class Hook {
 		this.activeTicketId = ticket.id;
 		this.startHeartbeat(ticket.id);
 
+		let outcome: "completed" | "failed" = "completed";
 		try {
 			// 3. Execute handler
 			const output = await this.handler(ticket);
@@ -84,12 +89,18 @@ export class Hook {
 			// 4. Mark complete
 			this.queue.complete(ticket.id, output);
 		} catch (error) {
+			outcome = "failed";
 			console.error(`Hook ${this.agentId} task failed:`, error);
 			// 5. Mark failed with maxRetries limit
 			this.queue.fail(ticket.id, false, this.maxRetries);
 		} finally {
 			this.activeTicketId = null;
 			this.stopHeartbeat();
+			try {
+				this.onSettled?.(ticket, outcome);
+			} catch (cbErr) {
+				console.error(`Hook ${this.agentId} onSettled callback failed:`, cbErr);
+			}
 		}
 
 		return true;
