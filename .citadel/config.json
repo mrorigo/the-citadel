@@ -19,6 +19,18 @@
       "model": "llama3:8b",
       "minWorkers": 1,
       "maxWorkers": 3
+    },
+    "evaluator": {
+      "provider": "ollama",
+      "model": "llama3:8b",
+      "minWorkers": 1,
+      "maxWorkers": 1
+    },
+    "router": {
+      "provider": "ollama",
+      "model": "llama3:8b",
+      "minWorkers": 1,
+      "maxWorkers": 1
     }
   },
   "pearls": {

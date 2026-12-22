@@ -17,7 +17,7 @@ export function getAgentModel(role: AgentRole, modelOverride?: string): Language
 
 	switch (provider) {
 		case "openai": {
-			const openaiCfg = config.providers.openai as
+			const openaiCfg = config.providers?.openai as
 				| { apiKey?: string; baseURL?: string; baseUrl?: string }
 				| undefined;
 			const baseURL = openaiCfg?.baseURL || openaiCfg?.baseUrl;
@@ -33,7 +33,7 @@ export function getAgentModel(role: AgentRole, modelOverride?: string): Language
 		}
 
 		case "anthropic": {
-			const apiKey = config.providers.anthropic?.apiKey || process.env.ANTHROPIC_API_KEY;
+			const apiKey = config.providers?.anthropic?.apiKey || process.env.ANTHROPIC_API_KEY;
 			if (apiKey) {
 				return createAnthropic({ apiKey })(model);
 			}
@@ -41,7 +41,7 @@ export function getAgentModel(role: AgentRole, modelOverride?: string): Language
 		}
 
 		case "ollama": {
-			if (!config.providers.ollama) {
+			if (!config.providers?.ollama) {
 				throw new Error("Ollama provider configuration is missing");
 			}
 			const ollama = createOpenAI({
