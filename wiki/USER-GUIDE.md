@@ -361,3 +361,65 @@ When `citadel daemon` is running on `:4141`:
 | `citadel inspect <pearlId>` | Inspect the active queue ticket and state for a specific Pearl. |
 | `citadel reset-queue [pearlId]` | Clear a stalled Pearl's ticket (or reset the entire queue if omitted). |
 | `citadel mcp-stdio -u <url>` | Bridge stdio MCP traffic to a running daemon's `/mcp` endpoint. |
+| `citadel runner --connect <url> --token <token>` | Connect this machine as a remote execution runner to a Citadel Daemon. |
+
+---
+
+## 15. Remote Runners
+
+Remote Runners let a single Citadel Daemon dispatch worker and gatekeeper jobs to paired remote machines (a Mac mini, Linux GPU workstation, or cloud VM) over an **outbound-only WebSocket** — no open inbound firewall ports and no SSH keys required on the remote host.
+
+### How It Works
+1. The remote machine dials *out* to `ws://<daemon-host>:4141/ws/runner` (works over LAN, Tailscale, or Cloudflare Tunnel).
+2. When a job starts, the daemon creates a `git bundle` of the task's worktree `HEAD` and serves it over HTTP (`GET /api/runners/jobs/:jobId/bundle`).
+3. The runner unpacks the bundle into a temporary directory, runs the configured runtime (`acp` or `docker-sandbox`) with the daemon's `/mcp` endpoint injected, and streams live updates and permission requests back to the daemon.
+4. When the agent commits its work, the runner uploads a delta `git bundle` (`baseSha..HEAD`) back to the daemon, which fast-forwards the local worktree branch.
+
+### Pairing a Remote Machine
+
+On the daemon host, generate a one-time pairing token:
+
+```bash
+curl -X POST http://127.0.0.1:4141/api/runners/token \
+  -H "Content-Type: application/json" \
+  -d '{"name":"mac-mini","connectUrl":"http://100.64.0.10:4141"}'
+```
+
+The response includes a ready-to-paste `command`. Run it on the remote machine:
+
+```bash
+citadel runner \
+  --connect ws://100.64.0.10:4141 \
+  --token ctd_rnr_... \
+  --name "mac-mini" \
+  --tags macos,ollama \
+  --max-jobs 2
+```
+
+### Routing an Agent Role to Remote Runners
+
+In `.citadel/config.json`, set `runtime: "remote"` on any worker or gatekeeper role:
+
+```json
+{
+  "agents": {
+    "worker": {
+      "provider": "openai",
+      "model": "gpt-6-luna",
+      "runtime": "remote",
+      "remoteRuntime": "acp",
+      "acpPreset": "codex",
+      "runnerTags": ["linux", "gpu"]
+    }
+  }
+}
+```
+
+- `remoteRuntime`: Which runtime the runner executes locally (`"acp"` or `"docker-sandbox"`, defaults to `"acp"`).
+- `runnerTags`: Optional capability filter (all listed tags must match).
+- `runnerId`: Optional pin to a specific connected runner.
+
+### Security Notes
+- Runner tokens are stored as SHA-256 hashes in `~/.citadel/runners.json` and are never returned by `GET /api/runners`.
+- Revoke any paired runner at any time with `DELETE /api/runners/<runnerId-or-tokenId>`.
+- Use `wss://` (via Tailscale, Caddy, or Cloudflare Tunnel) when connecting runners over untrusted networks.

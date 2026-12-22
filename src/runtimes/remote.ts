@@ -26,7 +26,7 @@ export interface RemoteWorkerRuntimeOptions {
 	model?: string;
 }
 
-function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+export function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
 	const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
 	return {
 		ok: res.status === 0,
