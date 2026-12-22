@@ -6,6 +6,13 @@ import { getPearls, type PearlsClient } from "../core/pearls";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { jsonSchemaToZod } from "../core/schema-utils";
+import {
+    editFileTool,
+    grepSearchTool,
+    listFilesTool,
+    readFileTool,
+    writeFileTool,
+} from "../tools/fs";
 import { runCommandTool } from "../tools/shell";
 import {
     createDelegateTaskTool,
@@ -19,6 +26,13 @@ export class WorkerAgent extends CoreAgent {
     constructor(role: AgentRole = "worker", model?: LanguageModel, pearlsClient?: PearlsClient) {
         super(role, model, pearlsClient);
         this.requiresExplicitCompletion = true;
+
+        // --- Native Worktree-Scoped Filesystem & Search Tools ---
+        this.registerTool(readFileTool.name, readFileTool.description, readFileTool.schema, readFileTool.handler);
+        this.registerTool(writeFileTool.name, writeFileTool.description, writeFileTool.schema, writeFileTool.handler);
+        this.registerTool(editFileTool.name, editFileTool.description, editFileTool.schema, editFileTool.handler);
+        this.registerTool(listFilesTool.name, listFilesTool.description, listFilesTool.schema, listFilesTool.handler);
+        this.registerTool(grepSearchTool.name, grepSearchTool.description, grepSearchTool.schema, grepSearchTool.handler);
 
         // --- Shell Execution (Static) ---
         this.registerTool(
@@ -44,7 +58,7 @@ export class WorkerAgent extends CoreAgent {
 
         if (ctx.pearlId) {
             try {
-                const pearl = await getPearls().get(ctx.pearlId);
+                const pearl = await (this.pearlsClient || getPearls()).get(ctx.pearlId);
                 const stepIdx = pearl.labels
                     ?.find((l) => l.startsWith("step:"))
                     ?.split(":")[1];
@@ -93,8 +107,8 @@ export class WorkerAgent extends CoreAgent {
 2. **Persistence**: Use \`report_progress\` for long-running tasks.
 3. **Completion**: You MUST call \`submit_work\` to finish. Include a concise \`summary\` of changes.
 4. **Filesystem**: 
-   - Before editing, use \`filesystem:list_directory\` or \`filesystem:directory_tree\` to understand the project structure.
-   - Use atomic edits. Avoid overwriting entire files unless necessary.
+   - Use \`list_files\`, \`grep_search\`, and \`read_file\` to inspect the workspace before editing.
+   - Use \`edit_file\` for surgical edits and \`write_file\` for new files.
    - Respect the exclusion patterns (node_modules, .git, etc.) automatically enforced by your tools.`;
     }
 }

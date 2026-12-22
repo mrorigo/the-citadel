@@ -1,5 +1,6 @@
 import { WorkerAgent } from "../agents/worker";
 import { AgentStepLimitReachedError } from "../core/agent";
+import { getAgentModel } from "../core/llm";
 import type { PearlsClient } from "../core/pearls";
 import type {
 	RuntimeExecutionRequest,
@@ -17,27 +18,34 @@ export class AISDKRuntime implements WorkerRuntime {
 
 	async execute(
 		req: RuntimeExecutionRequest,
-		_signal?: AbortSignal,
+		signal?: AbortSignal,
 	): Promise<RuntimeExecutionResult> {
-		const agent = new WorkerAgent(req.role, undefined, this.pearls);
+		const model = req.model ? getAgentModel(req.role, req.model) : undefined;
+		const agent = new WorkerAgent(req.role, model, this.pearls);
+		const sessionId = req.resumeSessionId || req.pearl.id;
 
 		try {
 			const result = await agent.run(req.prompt, {
 				pearlId: req.pearl.id,
 				pearl: req.pearl,
 				workspacePath: req.workspacePath,
+				onUpdate: req.onUpdate,
+				abortSignal: signal,
+				resumeSessionId: req.resumeSessionId,
 			});
 
 			const finalPearl = await this.pearls.get(req.pearl.id);
 			if (finalPearl.status === "needs_human" || finalPearl.labels?.includes("needs_human")) {
 				return {
 					status: "needs_human",
+					sessionId,
 					output: result,
 				};
 			}
 
 			return {
 				status: "completed",
+				sessionId,
 				output: result,
 			};
 		} catch (error: unknown) {
@@ -46,6 +54,7 @@ export class AISDKRuntime implements WorkerRuntime {
 			}
 			return {
 				status: "failed",
+				sessionId,
 				error: error instanceof Error ? error.message : String(error),
 			};
 		}

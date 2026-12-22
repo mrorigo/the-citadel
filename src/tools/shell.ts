@@ -39,8 +39,7 @@ export const runCommandTool = {
 			background?: boolean;
 			[key: string]: unknown;
 		},
-		_pearlsClient?: unknown,
-		toolContext?: { workspacePath?: string },
+		toolContext?: { workspacePath?: string; abortSignal?: AbortSignal },
 	) => {
 		// Normalize: accept both 'command' and 'cmd', convert arrays to strings
 		let command: string | undefined;
@@ -93,16 +92,30 @@ export const runCommandTool = {
 			let stdout = "";
 			let stderr = "";
 
-			const timer = setTimeout(() => {
-				// Kill the process group if it hangs
+			const killChild = () => {
 				try {
-					// On Unix, prepending '-' to the pid kills the process group
 					if (child.pid) {
-						process.kill(-child.pid, 'SIGTERM');
+						process.kill(-child.pid, "SIGTERM");
 					}
 				} catch (_e) {
-					child.kill('SIGTERM');
+					child.kill("SIGTERM");
 				}
+			};
+
+			const onAbort = () => {
+				clearTimeout(timer);
+				killChild();
+				resolve({
+					success: false,
+					error: "Command aborted",
+					stdout: stdout.trim(),
+					stderr: stderr.trim(),
+				});
+			};
+			toolContext?.abortSignal?.addEventListener("abort", onAbort, { once: true });
+
+			const timer = setTimeout(() => {
+				killChild();
 
 				resolve({
 					success: false,
@@ -122,6 +135,7 @@ export const runCommandTool = {
 
 			child.on("close", async (code) => {
 				clearTimeout(timer);
+				toolContext?.abortSignal?.removeEventListener("abort", onAbort);
 
 				if (code === 0) {
 					resolve({
@@ -141,6 +155,7 @@ export const runCommandTool = {
 
 			child.on("error", (err) => {
 				clearTimeout(timer);
+				toolContext?.abortSignal?.removeEventListener("abort", onAbort);
 				resolve({
 					success: false,
 					error: err.message,

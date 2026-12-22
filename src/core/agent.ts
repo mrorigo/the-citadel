@@ -21,8 +21,9 @@ import { getAgentModel } from "./llm";
 import { logger } from "./logger";
 import { getPearls, type PearlsClient } from "./pearls";
 import { getToolResultMemory } from "./memory";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { RuntimeUpdateEvent } from "../runtimes/types";
 
 function smartTruncate(obj: any, limit: number = 500): any {
     if (typeof obj === "string") {
@@ -44,6 +45,9 @@ function smartTruncate(obj: any, limit: number = 500): any {
 export interface AgentContext {
     pearlId?: string;
     workspacePath?: string;
+    onUpdate?: (event: RuntimeUpdateEvent) => void;
+    abortSignal?: AbortSignal;
+    resumeSessionId?: string;
     [key: string]: unknown;
 }
 
@@ -88,6 +92,7 @@ export abstract class CoreAgent {
     private mcpLoaded = false;
     protected async executeGenerateText(
         messages: ModelMessage[],
+        abortSignal?: AbortSignal,
     ): Promise<Awaited<ReturnType<typeof generateText>>> {
         // SANITIZATION: We must remove the 'execute' property before passing tools to the AI SDK.
         // If 'execute' is present, the SDK will auto-call the tool immediately on the provider's response.
@@ -104,6 +109,7 @@ export abstract class CoreAgent {
             model: this.model,
             tools: sanitizedTools,
             messages: messages,
+            ...(abortSignal ? { abortSignal } : {}),
         });
     }
 
@@ -221,7 +227,21 @@ export abstract class CoreAgent {
         };
 
         // Check Targets
+        const autonomyProtected = getConfig().autonomy?.requireHumanApprovalOn || [];
+        const isWrite =
+            toolName.includes("write") ||
+            toolName.includes("edit") ||
+            toolName.includes("delete");
+
         for (const target of targets) {
+            // Protected autonomy paths require explicit human approval via ask_decision
+            if (isWrite && autonomyProtected.length > 0 && matches(target, autonomyProtected)) {
+                return {
+                    allowed: false,
+                    error: `Modification of protected path '${target}' requires human approval. Call ask_decision before modifying this file.`,
+                };
+            }
+
             // Forbidden
             if (forbidden && matches(target, forbidden)) {
                 return {
@@ -232,10 +252,6 @@ export abstract class CoreAgent {
 
             // Read Only (Write Protection)
             if (read_only && matches(target, read_only)) {
-                const isWrite =
-                    toolName.includes("write") ||
-                    toolName.includes("edit") ||
-                    toolName.includes("delete");
                 if (isWrite) {
                     return {
                         allowed: false,
@@ -325,14 +341,37 @@ export abstract class CoreAgent {
         );
 
         const system = this.getSystemPrompt(baseSystem);
+        const sessionDir = join(workspacePath, ".citadel", "sessions");
+        const sessionId = context?.resumeSessionId || context?.pearlId;
+        const sessionFile = sessionId ? join(sessionDir, `${sessionId}.json`) : null;
 
-        const messages: ModelMessage[] = [
-            { role: "system", content: system },
-            {
-                role: "user",
-                content: `Context: ${JSON.stringify(context || {})}\n\nRequest: ${prompt}`,
-            },
-        ];
+        let messages: ModelMessage[] = [];
+        if (context?.resumeSessionId && sessionFile && existsSync(sessionFile)) {
+            try {
+                const saved = JSON.parse(readFileSync(sessionFile, "utf-8")) as ModelMessage[];
+                if (Array.isArray(saved) && saved.length > 0) {
+                    messages = [
+                        { role: "system", content: system },
+                        ...saved.filter((m) => m.role !== "system"),
+                        { role: "user", content: `Follow-up / Resumed Request:\n${prompt}` },
+                    ];
+                }
+            } catch {
+                // fall back to fresh conversation
+            }
+        }
+        if (messages.length === 0) {
+            const safeContext = { ...(context || {}) };
+            delete safeContext.onUpdate;
+            delete safeContext.abortSignal;
+            messages = [
+                { role: "system", content: system },
+                {
+                    role: "user",
+                    content: `Context: ${JSON.stringify(safeContext)}\n\nRequest: ${prompt}`,
+                },
+            ];
+        }
 
         let finalResult = "";
 
@@ -390,7 +429,7 @@ export abstract class CoreAgent {
 
             let result;
             try {
-                result = await this.executeGenerateText(messages);
+                result = await this.executeGenerateText(messages, context?.abortSignal);
             } catch (error: any) {
                 // LLM Traceability Enhancement
                 const traceId = `trace_${Date.now()}_${context?.pearlId || "unknown"}`;
@@ -558,6 +597,13 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                     tool: tc.toolName,
                     full_tc: tc,
                 });
+                context?.onUpdate?.({
+                    kind: "tool_call",
+                    toolName: tc.toolName,
+                    toolCallId: tc.toolCallId,
+                    status: "running",
+                    content: JSON.stringify(tc.input ?? {}).slice(0, 300),
+                });
 
                 let toolName = tc.toolName;
                 let toolItem = this.tools[toolName];
@@ -687,8 +733,8 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                         Array.isArray((output as any).content)
                     ) {
                         const projectContext = await getProjectContext().resolveContext(
-                            process.cwd(),
-                            process.cwd(),
+                            workspacePath,
+                            workspacePath,
                         );
                         if (projectContext?.config.frontmatter?.forbidden) {
                             const forbidden = projectContext.config.frontmatter.forbidden;
@@ -768,6 +814,13 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                     });
 
                     const toolOutput = { type: "text" as const, value: toolOutputValue };
+                    context?.onUpdate?.({
+                        kind: "tool_result",
+                        toolName,
+                        toolCallId: tc.toolCallId,
+                        status: "completed",
+                        content: toolOutputValue.slice(0, 500),
+                    });
 
                     toolResults.push({
                         type: "tool-result",
@@ -818,6 +871,16 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
             if (i === 49) {
                 logger.warn(`[${this.role}] Agent reached maximum step limit (50 steps) for ${context?.pearlId || "unknown"}`);
                 throw new AgentStepLimitReachedError(`Agent reached maximum step limit (50 steps) without explicit completion.`);
+            }
+        }
+
+        // Persist session history so follow-ups and needs_human resumes retain context
+        if (sessionFile && messages.length > 1) {
+            try {
+                mkdirSync(sessionDir, { recursive: true });
+                writeFileSync(sessionFile, JSON.stringify(messages, null, 2), "utf-8");
+            } catch (err) {
+                logger.debug(`[${this.role}] Failed to persist session history: ${err}`);
             }
         }
 
