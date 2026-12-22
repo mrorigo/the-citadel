@@ -177,10 +177,27 @@ open → in_progress ⇄ needs_human → verify → review → done
 - **`review`**: Passed Gatekeeper; awaiting PR merge or human approval.
 - **`done`**: Completed and archived.
 
-### 3.2 Formulas & 3-Tier Resolution
+#### Unblocking `needs_human` Tasks
+When an agent calls `ask_decision`, touches a protected path, or exceeds `maxRejections`, the Pearl pauses in `needs_human` and emits a `decision:requested` WebSocket event. To unblock it:
+
+1. **Via Daemon HTTP API:**
+   ```bash
+   curl -X POST http://127.0.0.1:4141/api/pearls/<pearl-id>/decision \
+     -H "Content-Type: application/json" \
+     -d '{"optionId": "approve", "freeText": "Proceed with option A", "recordAdr": false}'
+   ```
+   This records `context.last_decision` (and appends to `context.decisions`), removes the `needs_human` block, and moves the Pearl back to `open` so a worker can resume it.
+2. **Via MCP:** Call `approve_ticket` on the daemon's `/mcp` endpoint.
+3. **Via Pearls CLI:** Inspect the blocker with `prl show <pearl-id>` and update status with `prl update <pearl-id> --status open`.
+
+### 3.2 Formulas, Instructions & 3-Tier Resolution
 Formulas are declarative TOML workflows supporting `needs`, `if`, `for`, `on_failure`, typed `output_schema`, and Dynamic Data Piping (`{{steps.plan.output}}`). See [FORMULA-REFERENCE.md](./FORMULA-REFERENCE.md) for the full specification.
 
-Formulas and instruction files resolve in three layers (highest priority first):
+Prompt instructions are Markdown files injected automatically into agent system prompts:
+- **Role instructions:** `role-worker.md`, `role-gatekeeper.md`, `role-router.md` — applied to every task for that role.
+- **Tag instructions:** `tag-<label>.md` (e.g., `tag-planning.md`, `tag-security.md`) — appended whenever a Pearl carries the matching label.
+
+Both formulas and instruction files resolve in three layers (highest priority first):
 1. **Project:** `<repo>/.citadel/formulas/` and `<repo>/.citadel/instructions/`
 2. **User:** `~/.citadel/formulas/` and `~/.citadel/instructions/`
 3. **Built-in defaults:** `$CITADEL_DEFAULT_FORMULAS_DIR` and `$CITADEL_DEFAULT_INSTRUCTIONS_DIR`
@@ -195,8 +212,93 @@ Configure guardrails under `"autonomy"` in `.citadel/config.json`:
 - `lightsOut` / `defaultSandboxForLightsOut`: Automatically wraps ACP workers in ephemeral Docker sandboxes mounted strictly to their worktree.
 - `autoMerge`: Allows `GitHubWatcher` to merge passing PRs that stay inside all fences.
 
-### 3.4 Project Brain (`.citadel/brain/`)
+### 3.4 GitHubWatcher (PR Tracking & Auto-Merge)
+When running `citadel daemon` with the Conductor active, `GitHubWatcher` automatically polls every 30 seconds for Pearls in the **`review`** state that have a `pr_url` recorded in `metadata.pr_url` or `context.pr_url`.
+
+**Prerequisite:** The GitHub CLI (`gh`) must be installed and authenticated (`gh auth login`).
+
+On each poll cycle, `GitHubWatcher` runs `gh pr view <pr_url>` to inspect `state`, `reviewDecision`, `mergeStateStatus`, and `statusCheckRollup`:
+
+1. **PR already merged (`state === "MERGED"`):**
+   - Transitions the Pearl from `review` → `done` and stores the snapshot in `context.pr_status`.
+   - Emits `pearl:updated` over WebSocket.
+   - Cleans up the Molecule's Git worktree (if active) and emits `worktree:cleaned`.
+2. **PR still open (`state === "OPEN"`):**
+   - Computes the changed files against `origin/main` (falling back to `main` or `master`) inside the active worktree.
+   - Evaluates the `autonomy` policy:
+     - No changed file matches `requireHumanApprovalOn`.
+     - File count does not exceed `maxFilesChanged`.
+     - All GitHub status checks are passing (`SUCCESS`, `NEUTRAL`, or `SKIPPED`).
+     - `autonomy.autoMerge` is `true`.
+   - **If all checks pass:** runs `gh pr merge <pr_url> --squash --delete-branch`, marks the Pearl `done`, and cleans up the worktree.
+   - **Otherwise:** keeps the Pearl in `review`, writes `context.pr_status` and `context.autonomy_evaluation` (including the exact reason auto-merge was skipped), and emits `pearl:updated`.
+
+To enable auto-merge in `.citadel/config.json`:
+```json
+{
+  "autonomy": {
+    "autoMerge": true,
+    "maxFilesChanged": 25,
+    "requireHumanApprovalOn": ["**/auth/**", "**/billing/**", "**/migrations/**"]
+  }
+}
+```
+*(By default, `autoMerge` is `false`, so `GitHubWatcher` only tracks PR status and closes out Pearls/worktrees once a human merges the PR.)*
+
+### 3.5 Project Brain (`.citadel/brain/`)
 Markdown files in `.citadel/brain/concepts/` and `.citadel/brain/decisions/` (ADRs) are indexed in SQLite FTS5 and selectively injected into agent prompts based on each ticket's paths and keywords.
+
+### 3.6 Project Rules (`AGENTS.md` Frontmatter)
+`AGENTS.md` in your repository root accepts optional YAML frontmatter that Citadel enforces mechanically on file-access tools:
+```markdown
+---
+read_only:
+  - "package-lock.json"
+  - "migrations/**"
+forbidden:
+  - ".env*"
+  - "**/*.secret"
+ignore:
+  - "dist/**"
+  - "coverage/**"
+---
+# Project Guidelines
+...
+```
+- `forbidden`: Hidden from directory listings/searches and blocked from reads/writes.
+- `read_only`: Agents may inspect these paths but cannot modify them.
+- `ignore`: Excluded from default directory/search scans to keep context clean.
+
+### 3.7 ACP Presets & External `mcpServers`
+When `"runtime": "acp"` is set on an agent in `.citadel/config.json`, choose an `acpPreset`:
+
+| Preset | Underlying Command | Notes |
+| --- | --- | --- |
+| `codex` | `npx -y @agentclientprotocol/codex-acp` | Uses local Codex CLI auth. |
+| `claude-code` | `npx -y @agentclientprotocol/claude-agent-acp` | Uses local Claude Code auth. |
+| `opencode` | `opencode acp` | Supports `provider/model` IDs from `opencode models`. |
+| `ollama-opencode` | `ollama launch -y opencode -- acp` | Runs OpenCode against local Ollama models (`ollama ls`). |
+| `gemini` | `gemini --acp` | Uses local Gemini CLI auth. |
+
+To attach external MCP servers (such as GitHub) to agents, add an `"mcpServers"` block to `.citadel/config.json`:
+```json
+{
+  "mcpServers": {
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_TOKEN}" }
+    }
+  }
+}
+```
+
+### 3.8 Multi-Workspace Management
+Citadel tracks registered repositories in `~/.citadel/projects.json` (remembering `lastActiveProjectId`). You can start `citadel daemon` even outside an initialized repo and manage workspaces at runtime via the Daemon API:
+- `GET /api/projects` — list registered workspaces and the active project.
+- `POST /api/projects` — register a repository path.
+- `POST /api/projects/:id/activate` — switch the active workspace and restart the Conductor on it.
+- `POST /api/projects/:id/init` — initialize `.citadel/` and `.pearls/` inside a registered workspace.
 
 ---
 
@@ -218,4 +320,7 @@ When `citadel daemon` is running on `:4141`:
 | `citadel create <title> -f <formula> -v k=v` | Instantiate a formula into a Molecule. |
 | `citadel start` | Run the headless Conductor loop without HTTP. |
 | `citadel bridge` | Launch the Ink terminal dashboard. |
+| `citadel queue [-s <status>] [-j]` | List work-queue tickets (`queued`, `processing`, `completed`, `failed`). |
+| `citadel inspect <pearlId>` | Inspect the active queue ticket and state for a specific Pearl. |
+| `citadel reset-queue [pearlId]` | Clear a stalled Pearl's ticket (or reset the entire queue if omitted). |
 | `citadel mcp-stdio -u <url>` | Bridge stdio MCP traffic to a running daemon's `/mcp` endpoint. |
