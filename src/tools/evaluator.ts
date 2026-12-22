@@ -1,5 +1,6 @@
 import { tool } from "ai";
 import { z } from "zod";
+import { getConfig } from "../config";
 import type { AgentContext } from "../core/agent";
 import { getPearls, type PearlsClient } from "../core/pearls";
 
@@ -71,12 +72,55 @@ export const createRejectWorkTool = (_context: AgentContext, pearls?: import("..
             const labels = new Set(pearl.labels || []);
             labels.add("rejected");
 
+            const prevRejections = Number(pearl.context?.rejection_count || 0);
+            const nextRejections = prevRejections + 1;
+            let maxRejections = 2;
+            try {
+                maxRejections = getConfig().autonomy?.maxRejections ?? 2;
+            } catch {
+                // config may not be loaded in isolated unit tests
+            }
+
+            if (nextRejections > maxRejections) {
+                labels.add("hitl:decision");
+                const decision = {
+                    question: `Gatekeeper rejected this task ${nextRejections} times. How should we proceed?`,
+                    context: `Latest rejection: ${args.reason}\n\nFeedback: ${args.feedback}`,
+                    options: [
+                        { label: "Send back to worker with my guidance", recommended: true },
+                        { label: "Approve as-is and override Gatekeeper" },
+                        { label: "Fail and close this task" },
+                    ],
+                    createdAt: new Date().toISOString(),
+                };
+                await activePearls.update(pearlId, {
+                    status: "needs_human",
+                    labels: Array.from(labels),
+                    context: {
+                        ...(pearl.context || {}),
+                        rejection_count: nextRejections,
+                        pending_decision: decision,
+                    },
+                });
+                const audit = `**Escalated to Human (Rejection Loop)**\n\nRejections: ${nextRejections}/${maxRejections}\nReason: ${args.reason}\nFeedback: ${args.feedback}`;
+                return {
+                    success: true,
+                    escalated: true,
+                    message: `Rejected ${nextRejections} times — escalated ${pearlId} to needs_human.`,
+                    audit,
+                };
+            }
+
             await activePearls.update(pearlId, {
                 status: "open",
                 labels: Array.from(labels),
+                context: {
+                    ...(pearl.context || {}),
+                    rejection_count: nextRejections,
+                },
             });
 
-            const audit = `**Work Rejected**\n\nReason: ${args.reason}\nFeedback: ${args.feedback}`;
+            const audit = `**Work Rejected** (${nextRejections}/${maxRejections})\n\nReason: ${args.reason}\nFeedback: ${args.feedback}`;
 
             return {
                 success: true,

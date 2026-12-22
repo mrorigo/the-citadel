@@ -7,6 +7,9 @@ export interface AutonomyPolicy {
 	requireHumanApprovalOn: string[];
 	defaultSandboxForLightsOut: boolean;
 	sandboxImage: string;
+	maxFilesChanged?: number;
+	maxLinesChanged?: number;
+	maxRejections?: number;
 }
 
 export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
@@ -15,6 +18,9 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
 	requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
 	defaultSandboxForLightsOut: true,
 	sandboxImage: "sisyphus-prime:latest",
+	maxFilesChanged: 25,
+	maxLinesChanged: 1000,
+	maxRejections: 2,
 };
 
 export interface AutonomyEvaluation {
@@ -28,6 +34,7 @@ export function evaluateAutonomyPolicy(
 	changedFiles: string[],
 	policy: Partial<AutonomyPolicy> = {},
 	ciPassing = true,
+	diffStats?: { linesChanged?: number },
 ): AutonomyEvaluation {
 	const merged: AutonomyPolicy = { ...DEFAULT_AUTONOMY_POLICY, ...policy };
 	const matchedFiles = changedFiles.filter((file) =>
@@ -42,6 +49,28 @@ export function evaluateAutonomyPolicy(
 			matchedFiles,
 			canAutoMerge: false,
 			reason: `Changes touch protected paths: ${matchedFiles.join(", ")}`,
+		};
+	}
+
+	if (merged.maxFilesChanged && changedFiles.length > merged.maxFilesChanged) {
+		return {
+			requiresHumanApproval: true,
+			matchedFiles: changedFiles,
+			canAutoMerge: false,
+			reason: `Diff exceeds maxFilesChanged fence (${changedFiles.length} > ${merged.maxFilesChanged})`,
+		};
+	}
+
+	if (
+		merged.maxLinesChanged &&
+		diffStats?.linesChanged !== undefined &&
+		diffStats.linesChanged > merged.maxLinesChanged
+	) {
+		return {
+			requiresHumanApproval: true,
+			matchedFiles: changedFiles,
+			canAutoMerge: false,
+			reason: `Diff exceeds maxLinesChanged fence (${diffStats.linesChanged} > ${merged.maxLinesChanged})`,
 		};
 	}
 
