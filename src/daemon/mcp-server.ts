@@ -1,3 +1,4 @@
+import { getConfig } from "../config";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
@@ -397,10 +398,48 @@ export class CitadelMcpHandler {
 			case "reject_work": {
 				const pearlId = String(args.pearlId);
 				const feedback = String(args.feedback || "Rejected via MCP");
-				const updated = await pearls.update(pearlId, { status: "open" });
-				await pearls.addComment(pearlId, `Rejected by Gatekeeper: ${feedback}`);
+				const current = await pearls.get(pearlId);
+				const existingCtx = current.context || {};
+				const nextRejections = Number(existingCtx.rejection_count || 0) + 1;
+				let maxRejections = 2;
+				try {
+					maxRejections = getConfig().autonomy?.maxRejections ?? 2;
+				} catch {
+					// Use default when config not loaded
+				}
+
+				if (nextRejections >= maxRejections) {
+					const updated = await pearls.update(pearlId, {
+						status: "needs_human",
+						labels: Array.from(new Set([...(current.labels || []), "needs_human", "escalation"])),
+						context: {
+							...existingCtx,
+							rejection_count: nextRejections,
+							pending_decision: {
+								question: `Gatekeeper rejected this ticket ${nextRejections} times. Latest feedback: ${feedback}`,
+								options: [
+									{ id: "approve", label: "Approve anyway", rationale: "Accept current work and move forward" },
+									{ id: "retry", label: "Send back to worker", rationale: "Reset rejection counter and retry with guidance" },
+								],
+							},
+						},
+					});
+					await pearls.addComment(
+						pearlId,
+						`Escalated to needs_human after ${nextRejections} Gatekeeper rejections: ${feedback}`,
+					);
+					conductor.emitEvent("decision:requested", { pearlId, pearl: updated });
+					conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+					return { status: "needs_human", rejections: nextRejections, pearl: updated };
+				}
+
+				const updated = await pearls.update(pearlId, {
+					status: "open",
+					context: { ...existingCtx, rejection_count: nextRejections },
+				});
+				await pearls.addComment(pearlId, `Rejected by Gatekeeper (${nextRejections}/${maxRejections}): ${feedback}`);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
-				return { status: "open", pearl: updated };
+				return { status: "open", rejections: nextRejections, pearl: updated };
 			}
 
 			case "create_goal": {

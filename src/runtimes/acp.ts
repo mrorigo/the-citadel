@@ -255,15 +255,9 @@ export class ACPRuntime implements WorkerRuntime {
 					});
 				} else if (update.sessionUpdate === "plan") {
 					req.onUpdate?.({ kind: "plan", raw: update });
-				} else if (
-					update.sessionUpdate === "usage_update" ||
-					update.sessionUpdate === "session_info_update" ||
-					update.sessionUpdate === "available_commands_update"
-				) {
-					// Ignore noisy protocol telemetry updates in the live Activity trace
-				} else {
-					req.onUpdate?.({ kind: "raw", raw: update });
 				}
+				// Ignore protocol/telemetry updates (usage_update, config_option_update,
+				// session_info_update, available_commands_update, etc.) in live trace.
 			})
 			.onRequest("session/request_permission", async ({ params }) => {
 				const options = (params.options || []).map((o) => ({

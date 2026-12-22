@@ -178,7 +178,7 @@ export class Conductor extends EventEmitter {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off. Check the logs and current state to avoid repeating work.`;
 								}
 								if (runtime.name === "acp") {
-									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server and may be prefixed in your tool list (e.g. \`citadel_submit_work\`, \`citadel_ask_decision\`, \`citadel_fail_work\`, or \`mcp__citadel__submit_work\`).\nWhen your changes are complete and verified, call the \`submit_work\` tool from your available tool list with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`. If no prefixed Citadel completion tool appears in your tool list, simply reply with your final summary instead of looping.`;
+									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server (e.g. \`submit_work\`, \`ask_decision\`, \`fail_work\`, possibly prefixed like \`citadel_submit_work\`).\nWhen your changes are complete and verified, call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`.`;
 								}
 
 								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)
@@ -381,7 +381,12 @@ export class Conductor extends EventEmitter {
 									const mcpServers: RuntimeMcpServerConfig[] = [];
 									if (this.selfMcpServer) mcpServers.push(this.selfMcpServer);
 
-									const acpVerifyPrompt = `${verifyPrompt}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+									const workerRole = pearl.assignee || (pearl.context?.role as string) || "worker";
+									const isReadOnlyWorker = this.config.agents[workerRole]?.readOnly === true;
+									const readOnlyNote = isReadOnlyWorker
+										? `\nNOTE: The worker role "${workerRole}" is read-only (planning/analysis only). Do NOT require source-code edits or commits for this step; verify the submitted plan/output against the task description.`
+										: "";
+									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
 									await runtime.execute({
 										pearl,
