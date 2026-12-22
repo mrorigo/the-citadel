@@ -347,6 +347,22 @@ export class ACPRuntime implements WorkerRuntime {
 					activeSessionId = sessionRes.sessionId;
 				}
 
+				if (
+					activeSessionId &&
+					(this.options.preset === "codex" || this.options.args?.some((a) => a.includes("codex-acp"))) &&
+					this.resolveWorktreeGitCommonDir(req.workspacePath)
+				) {
+					try {
+						await cx.request("session/set_config_option", {
+							sessionId: activeSessionId,
+							configId: "mode",
+							value: "agent-full-access",
+						});
+					} catch {
+						// Ignore if agent does not support mode config option
+					}
+				}
+
 				if (req.model && activeSessionId && !modelAppliedViaCli) {
 					try {
 						await cx.request("session/set_config_option", {
