@@ -520,12 +520,9 @@ export class Conductor extends EventEmitter {
 	}
 
 	private async cycleRouter() {
-		const pearlsClient = this.pearls;
-		const queue = this.queue;
-
 		// 0. Zombie Cleanup: Release tickets that haven't pulsed a heartbeat in 15m
 		try {
-			const released = queue.releaseStalled(15 * 60 * 1000);
+			const released = this.queue.releaseStalled(15 * 60 * 1000);
 			if (released > 0) {
 				logger.info(`[Router] Released ${released} stalled/zombie tickets`);
 			}
@@ -533,271 +530,222 @@ export class Conductor extends EventEmitter {
 			logger.error("[Router] Failed to release stalled tickets", e);
 		}
 
-		// 1. Fetch Candidates (Ready or Verify)
-		// We fetch 'ready' (open pearls with all blockers closed) for workers
-		// and 'verify' (for gatekeepers)
-
-		// Strategy:
-		// A. Get READY pearls (open + all blockers closed) -> Send to Worker
-		const readyPearls = await pearlsClient.ready();
-
+		const readyPearls = await this.pearls.ready();
 		if (!readyPearls) {
 			logger.error("[Conductor] readyPearls is undefined!");
 			return;
 		}
 
-		// --- Stuck Pearl Recovery ---
-		// Detect pearls stuck in 'in_progress' with no active ticket and reset them
-		const inProgressPearls = await pearlsClient.list("in_progress");
-		for (const pearl of inProgressPearls) {
-			const active = queue.getActiveTicket(pearl.id);
-			if (!active) {
-				// RACE CONDITION FIX: Apply grace period
-				// If a ticket was COMPLETED within the last 5 seconds, don't reset yet.
-				// This gives the worker time to update the pearl status via the CLI.
-				const latest = queue.getLatestTicket(pearl.id);
-				const GRACE_PERIOD_MS = 5000;
+		await this.recoverStuckInProgressPearls();
+		await this.routeReadyPearls(readyPearls);
+		await this.routeVerifyPearls();
+	}
 
-				if (
-					latest &&
-					latest.status === "completed" &&
-					latest.completed_at &&
-					Date.now() - latest.completed_at < GRACE_PERIOD_MS
-				) {
+	private async recoverStuckInProgressPearls() {
+		const inProgressPearls = await this.pearls.list("in_progress");
+		const GRACE_PERIOD_MS = 5000;
+
+		for (const pearl of inProgressPearls) {
+			const active = this.queue.getActiveTicket(pearl.id);
+			if (active) {
+				if (pearl.labels?.includes("agent-error") || pearl.labels?.includes("failed")) {
 					logger.debug(
-						`[Router] Deferring reset of pearl ${pearl.id} (within 5s grace period of ticket completion)`,
+						`[Router] Skipping reset of failed pearl ${pearl.id} - active ticket exists.`,
 						{ pearlId: pearl.id },
 					);
-					continue;
 				}
+				continue;
+			}
 
-				// HITL / Review Protection: NEVER auto-reset HITL, needs_human, or review tasks
-				if (
-					pearl.status === "needs_human" ||
-					pearl.status === "review" ||
-					pearl.labels?.includes("hitl") ||
-					pearl.labels?.includes("escalation") ||
-					pearl.labels?.includes("needs_human") ||
-					pearl.labels?.includes("review")
-				) {
-					continue;
-				}
-
-				logger.warn(
-					`[Router] Resetting stuck pearl ${pearl.id} (in_progress with no active ticket)`,
+			const latest = this.queue.getLatestTicket(pearl.id);
+			if (
+				latest?.status === "completed" &&
+				latest.completed_at &&
+				Date.now() - latest.completed_at < GRACE_PERIOD_MS
+			) {
+				logger.debug(
+					`[Router] Deferring reset of pearl ${pearl.id} (within 5s grace period of ticket completion)`,
 					{ pearlId: pearl.id },
 				);
-				await pearlsClient.update(pearl.id, {
-					status: "open",
-					labels: [
-						...(pearl.labels || []).filter((l) => l !== "auto-recovered"),
-						"auto-recovered",
-					],
-				});
-			} else if (pearl.labels?.includes("agent-error") || pearl.labels?.includes("failed")) {
-				// We have an active ticket, but the pearl is flagged with an error.
-				// This usually means a previous run failed, but the current run is retrying.
-				// WE DO NOTHING HERE. Let the active ticket finish or fail.
-				logger.debug(`[Router] Skipping reset of failed pearl ${pearl.id} - active ticket exists.`, { pearlId: pearl.id });
+				continue;
 			}
+
+			const protectedLabels = ["hitl", "escalation", "needs_human", "review"];
+			if (
+				pearl.status === "needs_human" ||
+				pearl.status === "review" ||
+				protectedLabels.some((l) => pearl.labels?.includes(l))
+			) {
+				continue;
+			}
+
+			logger.warn(
+				`[Router] Resetting stuck pearl ${pearl.id} (in_progress with no active ticket)`,
+				{ pearlId: pearl.id },
+			);
+			await this.pearls.update(pearl.id, {
+				status: "open",
+				labels: [
+					...(pearl.labels || []).filter((l) => l !== "auto-recovered"),
+					"auto-recovered",
+				],
+			});
+		}
+	}
+
+	private async tryAutoCloseEpic(fresh: Pearl): Promise<boolean> {
+		if (!this.config.agents.gatekeeper?.autoCloseEpics) return false;
+		const blockers = fresh.blockers || [];
+		const allPearls = await this.pearls.getAll();
+		const childrenIds = allPearls.filter((p) => p.parent === fresh.id).map((c) => c.id);
+		const combinedBlockers = [...new Set([...blockers, ...childrenIds])];
+		if (combinedBlockers.length === 0) return false;
+
+		const blockerPearls = await Promise.all(
+			combinedBlockers.map((id) => this.pearls.get(id).catch(() => null)),
+		);
+		const validBlockers = blockerPearls.filter((b): b is Pearl => b !== null);
+		if (validBlockers.length > 0 && validBlockers.every((b) => b.status === "done")) {
+			logger.info(
+				`[Router] Auto-closing Epic ${fresh.id} (all blockers and children completed)`,
+				{ pearlId: fresh.id },
+			);
+			await this.pearls.update(fresh.id, {
+				status: "done",
+				acceptance_test: "Auto-closed: All subtasks and children completed.",
+			});
+			return true;
+		}
+		return false;
+	}
+
+	private async shouldSkipReadyPearl(fresh: Pearl): Promise<boolean> {
+		if (fresh.type === "epic") {
+			if (!(await this.tryAutoCloseEpic(fresh))) {
+				logger.info(`[Router] Skipping container/epic pearl ${fresh.id}`, {
+					pearlId: fresh.id,
+				});
+			}
+			return true;
 		}
 
-		for (const pearl of readyPearls) {
-			const active = queue.getActiveTicket(pearl.id);
-			if (!active) {
-				// Double-check: ensure pearl is STILL open
-				const fresh = await pearlsClient.get(pearl.id);
-				if (fresh.status !== "open") {
+		if (fresh.labels?.includes("molecule:cooking")) {
+			logger.debug(`[Router] Skipping cooking pearl ${fresh.id}`, { pearlId: fresh.id });
+			return true;
+		}
+
+		if (fresh.blockers && fresh.blockers.length > 0) {
+			const blockers = await Promise.all(fresh.blockers.map((id) => this.pearls.get(id)));
+			const activeBlockers = blockers.filter((b) => b.status !== "done");
+			if (activeBlockers.length > 0) {
+				logger.warn(
+					`[Router] Skipping ${fresh.id} - incorrectly marked ready (blocked by ${activeBlockers.map((b) => b.id).join(", ")})`,
+					{ pearlId: fresh.id },
+				);
+				return true;
+			}
+			if (fresh.labels?.includes("recovery")) {
+				const anyFailed = blockers.some((b) => b.labels?.includes("failed"));
+				if (!anyFailed) {
 					logger.info(
-						`[Router] Skipping ${pearl.id} (status changed to ${fresh.status})`,
-						{ pearlId: pearl.id },
+						`[Router] Skipping recovery pearl ${fresh.id} (all dependencies succeeded)`,
+						{ pearlId: fresh.id },
 					);
-					continue;
-				}
-
-				// Skip container/epic pearls - they are for organizational purposes only
-				if (fresh.type === "epic") {
-					// Check for Auto-Close
-					if (this.config.agents.gatekeeper?.autoCloseEpics) {
-						// 1. Get explicit blockers
-						const blockers = fresh.blockers || [];
-
-						// 2. Get implicit children (parent_child links) from the database
-						// This is expensive but necessary because the CLI doesn't yet provide 'children' in the 'show' output
-						const allPearls = await pearlsClient.getAll();
-						const children = allPearls.filter(p => p.parent === pearl.id);
-						const childrenIds = children.map(c => c.id);
-
-						const combinedBlockers = [...new Set([...blockers, ...childrenIds])];
-
-						if (combinedBlockers.length > 0) {
-							const blockerPearls = await Promise.all(
-								combinedBlockers.map((id) => pearlsClient.get(id).catch(() => null))
-							);
-							const validBlockers = blockerPearls.filter(b => b !== null) as Pearl[];
-
-							const allDone = validBlockers.every((b) => b.status === "done");
-							if (allDone && validBlockers.length > 0) {
-								logger.info(
-									`[Router] Auto-closing Epic ${pearl.id} (all blockers and children completed)`,
-									{ pearlId: pearl.id }
-								);
-								await pearlsClient.update(pearl.id, {
-									status: "done",
-									acceptance_test: "Auto-closed: All subtasks and children completed.",
-								});
-								continue;
-							}
-						}
-					}
-
-					logger.info(`[Router] Skipping container/epic pearl ${pearl.id}`, {
-						pearlId: pearl.id,
+					await this.pearls.update(fresh.id, {
+						status: "done",
+						acceptance_test: "Skipped: All dependencies succeeded without failure.",
 					});
-					continue;
+					return true;
 				}
-
-				// ATOMICITY: specific check for pearls being cooked by WorkflowEngine
-				if (fresh.labels?.includes("molecule:cooking")) {
-					logger.debug(`[Router] Skipping cooking pearl ${pearl.id}`, {
-						pearlId: pearl.id,
-					});
-					continue;
-				}
-
-				// Double check blockers
-				if (fresh.blockers && fresh.blockers.length > 0) {
-					const blockers = await Promise.all(
-						fresh.blockers.map((id) => pearlsClient.get(id)),
-					);
-					const activeBlockers = blockers.filter((b) => b.status !== "done");
-
-					if (activeBlockers.length > 0) {
-						logger.warn(
-							`[Router] Skipping ${pearl.id} - incorrectly marked ready (blocked by ${activeBlockers.map((b) => b.id).join(", ")})`,
-							{ pearlId: pearl.id },
-						);
-						continue;
-					}
-				}
-
-				// --- Recovery Logic ---
-				// Recovery pearls should only execute if their dependency (the main task) failed.
-				// If all blockers are done and none failed, we skip the recovery pearl.
-				if (fresh.labels?.includes("recovery")) {
-					const blockers = fresh.blockers || [];
-					if (blockers.length > 0) {
-						const blockerPearls = await Promise.all(
-							blockers.map((id) => pearlsClient.get(id)),
-						);
-						const anyFailed = blockerPearls.some((b) =>
-							b.labels?.includes("failed"),
-						);
-						const allDone = blockerPearls.every((b) => b.status === "done");
-
-						if (allDone && !anyFailed) {
-							logger.info(
-								`[Router] Skipping recovery pearl ${pearl.id} (all dependencies succeeded)`,
-								{ pearlId: pearl.id },
-							);
-							await pearlsClient.update(pearl.id, {
-								status: "done",
-								acceptance_test:
-									"Skipped: All dependencies succeeded without failure.",
-							});
-							continue;
-						}
-					}
-				}
-
-				// --- HITL Protection ---
-				if (
-					fresh.labels?.includes("hitl") ||
-					fresh.labels?.includes("escalation") ||
-					fresh.labels?.includes("needs_human")
-				) {
-					logger.info(`[Router] Skipping HITL/Escalation pearl ${pearl.id} (awaiting human action)`, {
-						pearlId: pearl.id,
-					});
-					continue;
-				}
-
-				// --- Data Piping ---
-				// Try to resolve dynamic context dependencies
-				// If context still has unresolved references, we wait.
-				const piped = await getPiper().pipeData(pearl.id);
-				if (piped) {
-					logger.info(`[Router] Piped data for ${pearl.id}`);
-				}
-
-				// Re-fetch to check context state
-				const currentPearl = await pearlsClient.get(pearl.id);
-				if (currentPearl.context) {
-					const ctxString = JSON.stringify(currentPearl.context);
-					if (ctxString.includes("{{steps.")) {
-						logger.info(
-							`[Router] Skipping ${pearl.id} (waiting for dependency data)`,
-							{ pearlId: pearl.id },
-						);
-						continue;
-					}
-				}
-
-				// Final TOCTOU check before enqueuing
-				const stillNoTicket = queue.getActiveTicket(pearl.id);
-				if (stillNoTicket) {
-					logger.debug(
-						`[Router] Pearl ${pearl.id} already has ticket (race avoided)`,
-						{ pearlId: pearl.id },
-					);
-					continue;
-				}
-
-				// Role-based routing
-				let targetRole = currentPearl.assignee || (currentPearl.context?.role as string) || (currentPearl.metadata?.role as string) || "worker";
-
-				// Fail-safe: Fallback to 'worker' if role doesn't exist in config
-				if (!this.config.agents[targetRole as keyof typeof this.config.agents]) {
-					logger.warn(`[Router] Role '${targetRole}' not found in config. Falling back to 'worker' for ${pearl.id}`);
-					targetRole = "worker";
-				}
-
-				logger.info(`[Router] Routing pearl ${pearl.id} to ${targetRole}`, {
-					pearlId: pearl.id,
-					targetRole,
-				});
-
-				// Deterministic routing: open -> specific role pool
-				this.queue.enqueue(pearl.id, currentPearl.priority, targetRole);
-				this.emitEvent("ticket:queued", {
-					pearlId: pearl.id,
-					priority: currentPearl.priority,
-					targetRole,
-				});
 			}
 		}
 
-		// B. Get VERIFY pearls -> Send to Gatekeeper
-		const verifyPearls = await pearlsClient.list("verify");
+		if (["hitl", "escalation", "needs_human"].some((l) => fresh.labels?.includes(l))) {
+			logger.info(
+				`[Router] Skipping HITL/Escalation pearl ${fresh.id} (awaiting human action)`,
+				{ pearlId: fresh.id },
+			);
+			return true;
+		}
+
+		return false;
+	}
+
+	private async routeReadyPearls(readyPearls: Pearl[]) {
+		for (const pearl of readyPearls) {
+			if (this.queue.getActiveTicket(pearl.id)) continue;
+
+			const fresh = await this.pearls.get(pearl.id);
+			if (fresh.status !== "open") {
+				logger.info(`[Router] Skipping ${pearl.id} (status changed to ${fresh.status})`, {
+					pearlId: pearl.id,
+				});
+				continue;
+			}
+
+			if (await this.shouldSkipReadyPearl(fresh)) continue;
+
+			const piped = await getPiper().pipeData(pearl.id);
+			if (piped) {
+				logger.info(`[Router] Piped data for ${pearl.id}`);
+			}
+
+			const currentPearl = await this.pearls.get(pearl.id);
+			if (currentPearl.context && JSON.stringify(currentPearl.context).includes("{{steps.")) {
+				logger.info(`[Router] Skipping ${pearl.id} (waiting for dependency data)`, {
+					pearlId: pearl.id,
+				});
+				continue;
+			}
+
+			if (this.queue.getActiveTicket(pearl.id)) {
+				logger.debug(`[Router] Pearl ${pearl.id} already has ticket (race avoided)`, {
+					pearlId: pearl.id,
+				});
+				continue;
+			}
+
+			let targetRole =
+				currentPearl.assignee ||
+				(currentPearl.context?.role as string) ||
+				(currentPearl.metadata?.role as string) ||
+				"worker";
+			if (!this.config.agents[targetRole as keyof typeof this.config.agents]) {
+				logger.warn(
+					`[Router] Role '${targetRole}' not found in config. Falling back to 'worker' for ${pearl.id}`,
+				);
+				targetRole = "worker";
+			}
+
+			logger.info(`[Router] Routing pearl ${pearl.id} to ${targetRole}`, {
+				pearlId: pearl.id,
+				targetRole,
+			});
+			this.queue.enqueue(pearl.id, currentPearl.priority, targetRole);
+			this.emitEvent("ticket:queued", {
+				pearlId: pearl.id,
+				priority: currentPearl.priority,
+				targetRole,
+			});
+		}
+	}
+
+	private async routeVerifyPearls() {
+		const verifyPearls = await this.pearls.list("verify");
 		for (const pearl of verifyPearls) {
-			const active = queue.getActiveTicket(pearl.id);
+			const active = this.queue.getActiveTicket(pearl.id);
 			if (!active) {
-				const fresh = await pearlsClient.get(pearl.id);
-				if (fresh.status !== "verify") {
+				const fresh = await this.pearls.get(pearl.id);
+				if (fresh.status !== "verify") continue;
+
+				if (this.queue.getActiveTicket(pearl.id)) {
+					logger.debug(`[Router] Pearl ${pearl.id} already has ticket (race avoided)`, {
+						pearlId: pearl.id,
+					});
 					continue;
 				}
 
-				// Final TOCTOU check before enqueuing
-				const stillNoTicket = queue.getActiveTicket(pearl.id);
-				if (stillNoTicket) {
-					logger.debug(
-						`[Router] Pearl ${pearl.id} already has ticket (race avoided)`,
-						{ pearlId: pearl.id }
-					);
-					continue;
-				}
-
-		let targetVerifier =
+				let targetVerifier =
 					(fresh.context?.verifier as string) ||
 					(fresh.metadata?.verifier as string) ||
 					"gatekeeper";
@@ -813,36 +761,25 @@ export class Conductor extends EventEmitter {
 					targetRole: targetVerifier,
 				});
 
-				// Deterministic routing: verify -> gatekeeper (or specialized verifier)
-				queue.enqueue(pearl.id, fresh.priority, targetVerifier);
+				this.queue.enqueue(pearl.id, fresh.priority, targetVerifier);
 				this.emitEvent("ticket:queued", {
 					pearlId: pearl.id,
 					priority: fresh.priority,
 					targetRole: targetVerifier,
 				});
-			} else {
-				// CLEANUP: Check for Zombie Worker Ticket
-				// If pearl is 'verify' but active ticket is a worker role (not a gatekeeper), the worker is effectively done/stuck.
-				if (!this.gatekeeperPools.has(active.target_role) && active.status !== "completed") {
-					logger.warn(
-						`[Router] Found zombie worker ticket for verify pearl ${pearl.id}. Cleaning up.`,
-						{ pearlId: pearl.id, ticketId: active.id },
+			} else if (!this.gatekeeperPools.has(active.target_role) && active.status !== "completed") {
+				logger.warn(
+					`[Router] Found zombie worker ticket for verify pearl ${pearl.id}. Cleaning up.`,
+					{ pearlId: pearl.id, ticketId: active.id },
+				);
+				try {
+					// @ts-expect-error - Accessing private DB for explicit cleanup
+					this.queue.db.run(
+						`UPDATE tickets SET status = 'completed', completed_at = ? WHERE id = ?`,
+						[Date.now(), active.id],
 					);
-
-					// Force complete the ticket to allow gatekeeper assignment
-					try {
-						// @ts-expect-error - Accessing private DB for explicit cleanup
-						this.queue.db.run(
-							`UPDATE tickets SET status = 'completed', completed_at = ? WHERE id = ?`,
-							[Date.now(), active.id],
-						);
-					} catch (e) {
-						logger.error(
-							`[Router] Failed to cleanup zombie ticket ${active.id}`,
-							e,
-						);
-					}
-					// Continue to next cycle to pick it up as free
+				} catch (e) {
+					logger.error(`[Router] Failed to cleanup zombie ticket ${active.id}`, e);
 				}
 			}
 		}

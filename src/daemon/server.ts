@@ -319,6 +319,21 @@ export class DaemonServer {
 		const method = req.method;
 
 		try {
+			const response =
+				(await this.handleProjectRoutes(req, path, method)) ??
+				(await this.handleSystemRoutes(req, url, path, method)) ??
+				(await this.handlePearlRoutes(req, url, path, method)) ??
+				(await this.handleWorkflowRoutes(req, path, method)) ??
+				(await this.handleBrainAndFormulaRoutes(req, path, method));
+			return response ?? this.json({ error: "Not found" }, 404);
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			logger.error(`[DaemonServer] API error on ${method} ${path}:`, error);
+			return this.json({ error: message }, 500);
+		}
+	}
+
+	private async handleProjectRoutes(req: Request, path: string, method: string): Promise<Response | null> {
 			// GET /api/projects
 			if (method === "GET" && path === "/api/projects") {
 				return this.json({
@@ -398,7 +413,15 @@ export class DaemonServer {
 				}
 				return this.json({ removed, id }, removed ? 200 : 404);
 			}
+			return null;
+	}
 
+	private async handleSystemRoutes(
+		req: Request,
+		url: URL,
+		path: string,
+		method: string,
+	): Promise<Response | null> {
 			// GET /api/config (raw .citadel/config.json preserving ${ENV_VAR} placeholders)
 			if (method === "GET" && path === "/api/config") {
 				const configPath = join(this.brainRootDir, ".citadel", "config.json");
@@ -462,7 +485,15 @@ export class DaemonServer {
 				await this.conductor.stop();
 				return this.json({ status: "stopped", conductor: this.conductor.getStatus() });
 			}
+			return null;
+	}
 
+	private async handlePearlRoutes(
+		req: Request,
+		url: URL,
+		path: string,
+		method: string,
+	): Promise<Response | null> {
 			// POST /api/pearls (Quick Task creation without requiring a formula)
 			if (method === "POST" && path === "/api/pearls") {
 				const body = (await req.json()) as {
@@ -693,7 +724,14 @@ export class DaemonServer {
 				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 				return this.json({ pearl: updated, reset: true });
 			}
+			return null;
+	}
 
+	private async handleWorkflowRoutes(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<Response | null> {
 			// GET /api/goals
 			if (method === "GET" && path === "/api/goals") {
 				const goals = await this.goalRunner.listGoals();
@@ -751,7 +789,14 @@ export class DaemonServer {
 				this.conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula: body.formula });
 				return this.json({ moleculeId }, 201);
 			}
+			return null;
+	}
 
+	private async handleBrainAndFormulaRoutes(
+		req: Request,
+		path: string,
+		method: string,
+	): Promise<Response | null> {
 			// GET /api/brain
 			if (method === "GET" && path === "/api/brain") {
 				const brain = new BrainIndex(this.brainRootDir);
@@ -828,12 +873,7 @@ export class DaemonServer {
 				return this.json({ name, saved: true });
 			}
 
-			return this.json({ error: "Not found" }, 404);
-		} catch (error: unknown) {
-			const message = error instanceof Error ? error.message : String(error);
-			logger.error(`[DaemonServer] API error on ${method} ${path}:`, error);
-			return this.json({ error: message }, 500);
-		}
+			return null;
 	}
 
 	private async handleStatic(url: URL): Promise<Response> {

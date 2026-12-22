@@ -9,64 +9,50 @@ interface JsonSchema {
 	additionalProperties?: boolean | unknown;
 }
 
+const PRIMITIVE_FACTORIES: Record<string, () => z.ZodTypeAny> = {
+	string: () => z.string(),
+	number: () => z.number(),
+	integer: () => z.number(),
+	boolean: () => z.boolean(),
+};
+
+function applyDescription(zodType: z.ZodTypeAny, description?: string): z.ZodTypeAny {
+	return description ? zodType.describe(description) : zodType;
+}
+
+function convertObjectSchema(schema: JsonSchema): z.ZodTypeAny {
+	const shape: Record<string, z.ZodTypeAny> = {};
+	const props = (schema.properties || {}) as Record<string, JsonSchema>;
+	const required = new Set(Array.isArray(schema.required) ? schema.required : []);
+
+	for (const [key, propSchema] of Object.entries(props)) {
+		const zodProp = jsonSchemaToZod(propSchema);
+		shape[key] = required.has(key) ? zodProp : zodProp.optional();
+	}
+
+	if (Object.keys(props).length === 0 && schema.additionalProperties !== false) {
+		return z.object({}).passthrough();
+	}
+
+	return applyDescription(z.object(shape), schema.description);
+}
+
 export function jsonSchemaToZod(schema: JsonSchema | string): z.ZodTypeAny {
 	if (!schema) return z.any();
 	if (typeof schema === "string") {
-		// handle shorthand types? "string", "number"
-		if (schema === "string") return z.string();
-		if (schema === "number") return z.number();
-		if (schema === "boolean") return z.boolean();
-		return z.any();
+		return PRIMITIVE_FACTORIES[schema]?.() ?? z.any();
 	}
 
 	const type = schema.type;
-
-	if (type === "string") {
-		let s = z.string();
-		if (schema.description) s = s.describe(schema.description);
-		return s;
-	} else if (type === "number" || type === "integer") {
-		let n = z.number();
-		if (schema.description) n = n.describe(schema.description);
-		return n;
-	} else if (type === "boolean") {
-		let b = z.boolean();
-		if (schema.description) b = b.describe(schema.description);
-		return b;
-	} else if (type === "array") {
-		const itemSchema = schema.items
-			? jsonSchemaToZod(schema.items as JsonSchema)
-			: z.any();
-		let a = z.array(itemSchema);
-		if (schema.description) a = a.describe(schema.description);
-		return a;
-	} else if (type === "object") {
-		const shape: Record<string, z.ZodTypeAny> = {};
-		const props = (schema.properties || {}) as Record<string, JsonSchema>;
-		const required = new Set(
-			Array.isArray(schema.required) ? schema.required : [],
-		);
-
-		for (const [key, propSchema] of Object.entries(props)) {
-			let zodProp = jsonSchemaToZod(propSchema);
-			if (!required.has(key)) {
-				zodProp = zodProp.optional();
-			}
-			shape[key] = zodProp;
-		}
-
-		// Handle record (additionalProperties) if no properties defined
-		// Use passthrough instead of z.record to avoid empty schema generation issues
-		if (
-			Object.keys(props).length === 0 &&
-			schema.additionalProperties !== false
-		) {
-			return z.object({}).passthrough();
-		}
-
-		let o = z.object(shape);
-		if (schema.description) o = o.describe(schema.description);
-		return o;
+	if (type && PRIMITIVE_FACTORIES[type]) {
+		return applyDescription(PRIMITIVE_FACTORIES[type](), schema.description);
+	}
+	if (type === "array") {
+		const itemSchema = schema.items ? jsonSchemaToZod(schema.items as JsonSchema) : z.any();
+		return applyDescription(z.array(itemSchema), schema.description);
+	}
+	if (type === "object") {
+		return convertObjectSchema(schema);
 	}
 
 	return z.any();

@@ -313,25 +313,342 @@ export abstract class CoreAgent {
      * - Runs a manual loop interacting with the LLM
      * - Handles tool execution manually for better control/logging
      */
+    private pruneHistory(messages: ModelMessage[], maxHistoryMessages: number): void {
+        if (messages.length <= maxHistoryMessages) return;
+        const systemMessage = messages[0];
+        const userRequest = messages[1];
+        const lastNCount = Math.max(0, maxHistoryMessages - 2);
+        const lastN = messages.slice(-lastNCount);
+
+        if (lastN.length > 0 && lastN[0] && lastN[0].role === "tool") {
+            const originalIndex = messages.indexOf(lastN[0]);
+            if (originalIndex > 0) {
+                const preceding = messages[originalIndex - 1];
+                if (preceding && preceding !== userRequest && preceding !== systemMessage) {
+                    lastN.unshift(preceding);
+                }
+            }
+        }
+
+        messages.length = 0;
+        if (systemMessage) messages.push(systemMessage);
+        if (userRequest && userRequest !== systemMessage) messages.push(userRequest);
+        messages.push(...lastN);
+    }
+
+    private writeLlmErrorTrace(
+        error: any,
+        messages: ModelMessage[],
+        workspacePath: string,
+        pearlId?: string,
+    ): Error {
+        const traceId = `trace_${Date.now()}_${pearlId || "unknown"}`;
+        const traceDir = join(workspacePath, ".citadel", "traces");
+        const tracePath = join(traceDir, `${traceId}.json`);
+
+        let detailedMessage = error.message;
+        if (error.responseBody) {
+            try {
+                const body = JSON.parse(error.responseBody);
+                const bodyError = body.error || body;
+                const msg = bodyError.message || bodyError.error?.message;
+                if (msg && msg !== "Provider returned error") {
+                    detailedMessage = `${error.message} (${msg})`;
+                }
+            } catch {
+                // Ignore parse errors
+            }
+        }
+
+        const traceContent = {
+            timestamp: new Date().toISOString(),
+            role: this.role,
+            pearlId,
+            error: {
+                name: error.name,
+                message: error.message,
+                stack: error.stack,
+                statusCode: error.statusCode,
+                responseBody: error.responseBody,
+                data: error.data,
+                cause: error.cause,
+            },
+            messages: messages.map((m) => ({
+                role: m.role,
+                content: smartTruncate(m.content, 5000),
+            })),
+            tools: Object.keys(this.tools).map((t) => {
+                const toolObj = this.tools[t] as any;
+                return {
+                    name: t,
+                    description: toolObj.description,
+                    inputSchema: toolObj.inputSchema,
+                    parameters: toolObj.parameters,
+                };
+            }),
+        };
+
+        try {
+            mkdirSync(traceDir, { recursive: true });
+            writeFileSync(tracePath, JSON.stringify(traceContent, null, 2));
+            logger.error(
+                `[${this.role}] LLM execution failed (Status: ${error.statusCode || "N/A"}). Detailed trace written to: ${tracePath}`,
+                error,
+            );
+        } catch (logErr) {
+            logger.error(`[${this.role}] Failed to write trace file`, logErr);
+        }
+
+        return new Error(
+            `LLM Error (${error.name}: ${detailedMessage}${error.statusCode ? ` | Status: ${error.statusCode}` : ""}). Trace: ${tracePath}`,
+        );
+    }
+
+    private buildCompletionHint(completionRetryCount: number): string {
+        let hint = `# MANDATORY COMPLETION PROTOCOL
+You provided a response but did not call a completion tool. 
+To finalize your work, you MUST call exactly one of: \`submit_work\`, \`approve_work\`, \`reject_work\`, or \`fail_work\`.
+
+**Text-only responses are NOT accepted as task completion.** 
+If you are finished, submit your work now. If you are still working, continue with your next tool call.`;
+
+        if (completionRetryCount > 1) {
+            const primaryTool = Object.keys(this.tools).find(
+                (t) =>
+                    t.includes("submit_work") ||
+                    t.includes("approve_work") ||
+                    t.includes("reject_work"),
+            );
+            if (primaryTool) {
+                hint += `\n\n### Tool Schema Reference: ${primaryTool}
+\`\`\`json
+${JSON.stringify(this.schemas[primaryTool], null, 2)}
+\`\`\``;
+            }
+        }
+        return hint;
+    }
+
+    private resolveToolItem(rawName: string): { toolName: string; toolItem: any } {
+        let toolName = rawName;
+        let toolItem = this.tools[toolName];
+
+        if (!toolItem && toolName.length >= 5) {
+            const matches = Object.keys(this.tools).filter(
+                (k) => k.endsWith(`_${toolName}`) || k.endsWith(`-${toolName}`),
+            );
+            if (matches.length === 1 && matches[0]) {
+                logger.info(`[${this.role}] Auto-resolved tool ${toolName} to ${matches[0]}`);
+                toolName = matches[0];
+                toolItem = this.tools[toolName] || this.dynamicTools[toolName];
+            } else {
+                toolItem = this.dynamicTools[toolName] || this.tools[toolName];
+            }
+        }
+        return { toolName, toolItem };
+    }
+
+    private async filterListDirectoryOutput(output: any, workspacePath: string): Promise<void> {
+        if (!output?.content || !Array.isArray(output.content)) return;
+        const projectContext = await getProjectContext().resolveContext(workspacePath, workspacePath);
+        const forbidden = projectContext?.config.frontmatter?.forbidden;
+        if (!forbidden) return;
+
+        output.content = output.content.map((part: any) => {
+            if (part.type !== "text" || !part.text) return part;
+            const filteredLines = part.text.split("\n").filter((line: string) => {
+                const cleanLine = line.replace(/^\[(FILE|DIR)\]\s+/, "").trim();
+                return !forbidden.some((pattern: string) =>
+                    minimatch(cleanLine, pattern, { dot: true, matchBase: true }),
+                );
+            });
+            return { type: "text", text: filteredLines.join("\n") };
+        });
+    }
+
+    private async executeSingleToolCall(
+        tc: { toolCallId: string; toolName: string; input: unknown },
+        messages: ModelMessage[],
+        context: AgentContext | undefined,
+        workspacePath: string,
+        maxToolResponseSize: number,
+        auditLogs: string[],
+    ): Promise<{ toolResult: ToolResultPart; finished: boolean }> {
+        logger.info(`[${this.role}] Executing tool: ${tc.toolName}`, {
+            tool: tc.toolName,
+            full_tc: tc,
+        });
+        context?.onUpdate?.({
+            kind: "tool_call",
+            toolName: tc.toolName,
+            toolCallId: tc.toolCallId,
+            status: "running",
+            content: JSON.stringify(tc.input ?? {}).slice(0, 300),
+        });
+
+        const { toolName, toolItem } = this.resolveToolItem(tc.toolName);
+        const makeError = (value: string) => ({
+            finished: false,
+            toolResult: {
+                type: "tool-result",
+                toolCallId: tc.toolCallId,
+                toolName: tc.toolName,
+                output: { type: "error-text", value },
+            } as ToolResultPart,
+        });
+
+        if (!toolItem) {
+            const hint = toolName.includes("read_file")
+                ? "Did you mean `filesystem_read_text_file`?"
+                : toolName.includes("write_file")
+                    ? "Did you mean `filesystem_write_text_file`?"
+                    : "";
+            return makeError(`Tool ${tc.toolName} not found. ${hint}`);
+        }
+        if (!toolItem.execute) {
+            return makeError(`Tool ${tc.toolName} has no execute method`);
+        }
+
+        try {
+            const schema = this.schemas[toolName];
+            const validatedInput =
+                schema && "parse" in schema && typeof schema.parse === "function"
+                    ? schema.parse(tc.input)
+                    : tc.input;
+            const perm = await this.checkPermissions(
+                toolName,
+                validatedInput as Record<string, unknown>,
+                workspacePath,
+            );
+            if (!perm.allowed) {
+                logger.warn(`[${this.role}] Permission denied for ${toolName}: ${perm.error}`);
+                return makeError(`Permission Denied: ${perm.error}`);
+            }
+
+            if (
+                toolName.includes("search_files") ||
+                toolName.includes("directory_tree") ||
+                toolName.includes("list_directory")
+            ) {
+                const projectContext = await getProjectContext().resolveContext(
+                    workspacePath,
+                    workspacePath,
+                );
+                const ignored = getIgnoredPatterns();
+                const frontmatterExcludes = projectContext?.config.frontmatter
+                    ? [
+                          ...(projectContext.config.frontmatter.forbidden || []),
+                          ...(projectContext.config.frontmatter.ignore || []),
+                      ]
+                    : [".git/**", "node_modules/**", ".env", ".DS_Store"];
+                const excludes = Array.from(new Set([...ignored, ...frontmatterExcludes]));
+                if (excludes.length > 0) {
+                    (validatedInput as any).excludePatterns = excludes;
+                }
+            }
+
+            const output = await toolItem.execute(validatedInput, {
+                toolCallId: tc.toolCallId,
+                messages,
+                ...(context || {}),
+                pearlsClient: this.pearlsClient,
+            });
+
+            if (toolName.includes("list_directory")) {
+                await this.filterListDirectoryOutput(output, workspacePath);
+            }
+
+            const completionTools = [
+                "submit_work",
+                "approve_work",
+                "reject_work",
+                "fail_work",
+                "enqueue_task",
+                "ask_decision",
+            ];
+            const finished = completionTools.includes(toolName);
+
+            if (output && typeof output === "object" && typeof (output as any).audit === "string") {
+                auditLogs.push((output as any).audit);
+            }
+
+            let toolOutputValue = typeof output === "string" ? output : JSON.stringify(output);
+            const offloadThreshold =
+                getConfig().context?.offloadThresholds?.[toolName] || maxToolResponseSize;
+
+            if (toolOutputValue.length > offloadThreshold) {
+                logger.info(
+                    `[${this.role}] Tool ${toolName} output (${toolOutputValue.length} chars) exceeds threshold (${offloadThreshold}). Offloading to memory.`,
+                );
+                const memoryId = await getToolResultMemory().store(
+                    context?.pearlId || "default",
+                    toolOutputValue,
+                );
+                toolOutputValue = `--- TOOL RESULT OFFLOADED ---\nThe result from '${toolName}' was too large and has been offloaded to Citadel Memory.\nResult ID: ${memoryId}\n\nYou MUST use the 'inspect_result' tool with this ID to query or analyze the content.`;
+            } else if (toolOutputValue.length > maxToolResponseSize) {
+                const truncated = toolOutputValue.substring(0, maxToolResponseSize);
+                toolOutputValue = `${truncated}\n... [Output truncated. Total size: ${toolOutputValue.length} characters (Limit: ${maxToolResponseSize})]`;
+                logger.warn(
+                    `[${this.role}] Tool ${toolName} output truncated from ${toolOutputValue.length} to ${maxToolResponseSize}`,
+                );
+            }
+
+            logger.info(`[${this.role}] Tool ${toolName} finished`, {
+                tool: toolName,
+                input: tc.input,
+                output: smartTruncate(output, 500),
+                size: toolOutputValue.length,
+            });
+
+            context?.onUpdate?.({
+                kind: "tool_result",
+                toolName,
+                toolCallId: tc.toolCallId,
+                status: "completed",
+                content: toolOutputValue.slice(0, 500),
+            });
+
+            return {
+                finished,
+                toolResult: {
+                    type: "tool-result",
+                    toolCallId: tc.toolCallId,
+                    toolName: tc.toolName,
+                    output: { type: "text" as const, value: toolOutputValue },
+                } as ToolResultPart,
+            };
+        } catch (error: unknown) {
+            let errorMessage = error instanceof Error ? error.message : String(error);
+            if (error instanceof z.ZodError) {
+                const formattedIssues = error.issues
+                    .map((i) => `${i.path.join(".")}: ${i.message}`)
+                    .join("; ");
+                errorMessage = `Validation Error: Invalid arguments. Issues: [${formattedIssues}]. Please correct your input and retry.`;
+            }
+            logger.error(`[${this.role}] Tool execution failed: ${tc.toolName}`, {
+                error: errorMessage,
+            });
+            return makeError(errorMessage);
+        }
+    }
+
     async run(prompt: string, context?: AgentContext): Promise<string> {
-        logger.info(`[${this.role}] Running...`, { role: this.role, prompt: prompt.length > 400 ? `${prompt.slice(0, 400)}...` : prompt });
+        logger.info(`[${this.role}] Running...`, {
+            role: this.role,
+            prompt: prompt.length > 400 ? `${prompt.slice(0, 400)}...` : prompt,
+        });
 
-        // Ensure MCP tools are loaded
         await this.registerBuiltinTools();
-
-        // 0. Load Dynamic Tools
         this.dynamicTools = await this.getDynamicTools(context);
 
-        // 1. Resolve Context and Build Prompt using InstructionService
         const workspacePath = context?.workspacePath || process.cwd();
-        const instructionService = getInstructionService();
-        const baseSystem = await instructionService.buildPrompt(
+        const baseSystem = await getInstructionService().buildPrompt(
             {
                 role: this.role,
                 pearlId: context?.pearlId,
                 labels: context?.labels as string[] | undefined,
                 workspacePath,
-                context: context,
+                context,
             },
             `You are a ${this.role}. Execute the request.
         
@@ -374,137 +691,38 @@ export abstract class CoreAgent {
         }
 
         let finalResult = "";
-
-
-
         let completionRetryCount = 0;
         const maxCompletionRetries = 1;
         let completionToolCalled = false;
-
-        const totalUsage = {
-            inputTokens: 0,
-            outputTokens: 0,
-            totalTokens: 0,
-        };
-
-        // Audit Log Collection
+        const totalUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
         const auditLogs: string[] = [];
         let finished = false;
 
-        // Max steps 50 to prevent infinite loops but allow complex tasks
         for (let i = 0; i < 50; i++) {
-            // Prune History
             const config = getConfig();
-            const { maxHistoryMessages = 20, maxToolResponseSize = 50000, maxMessageSize = 100000 } = config.context || {};
+            const {
+                maxHistoryMessages = 20,
+                maxToolResponseSize = 50000,
+                maxMessageSize = 100000,
+            } = config.context || {};
 
-            if (messages.length > maxHistoryMessages) {
-                const systemMessage = messages[0];
-                const userRequest = messages[1];
-
-                // Keep system + request + last N to reach maxHistoryMessages
-                const lastNCount = Math.max(0, maxHistoryMessages - 2);
-                const lastN = messages.slice(-lastNCount);
-
-                // Safety Check: Avoid splitting Tool Call / Tool Result pairs
-                // If the first message in our slice is a 'tool' result, we likely dropped the 'assistant' call.
-                // We should grab the preceding message too.
-                if (lastN.length > 0 && lastN[0] && lastN[0].role === "tool") {
-                    const toolResult = lastN[0];
-                    const originalIndex = messages.indexOf(toolResult);
-                    if (originalIndex > 0) {
-                        const preceding = messages[originalIndex - 1];
-                        if (preceding && preceding !== userRequest && preceding !== systemMessage) {
-                            lastN.unshift(preceding);
-                        }
-                    }
-                }
-
-                // Reconstruct: Keep System + Request + Recent Context
-                messages.length = 0;
-                if (systemMessage) messages.push(systemMessage);
-                if (userRequest && userRequest !== systemMessage)
-                    messages.push(userRequest);
-                messages.push(...lastN);
-            }
+            this.pruneHistory(messages, maxHistoryMessages);
 
             let result: Awaited<ReturnType<typeof generateText>>;
             try {
                 result = await this.executeGenerateText(messages, context?.abortSignal);
             } catch (error: any) {
-                // LLM Traceability Enhancement
-                const traceId = `trace_${Date.now()}_${context?.pearlId || "unknown"}`;
-                const traceDir = join(workspacePath, ".citadel", "traces");
-                const tracePath = join(traceDir, `${traceId}.json`);
-
-                const errorMetadata = {
-                    name: error.name,
-                    message: error.message,
-                    stack: error.stack,
-                    statusCode: error.statusCode,
-                    responseBody: error.responseBody,
-                    data: error.data,
-                    cause: error.cause
-                };
-
-                // Try to extract a more useful message from responseBody if it exists
-                let detailedMessage = error.message;
-                if (error.responseBody) {
-                    try {
-                        const body = JSON.parse(error.responseBody);
-                        const bodyError = body.error || body;
-                        const msg = bodyError.message || bodyError.error?.message;
-                        if (msg && msg !== "Provider returned error") {
-                            detailedMessage = `${error.message} (${msg})`;
-                        }
-                    } catch (e) {
-                        // Ignore parse errors
-                    }
-                }
-
-                const traceContent = {
-                    timestamp: new Date().toISOString(),
-                    role: this.role,
-                    pearlId: context?.pearlId,
-                    error: errorMetadata,
-                    messages: messages.map(m => ({
-                        role: m.role,
-                        content: smartTruncate(m.content, 5000)
-                    })),
-                    tools: Object.keys(this.tools).map(t => {
-                        const toolObj = this.tools[t] as any;
-                        return {
-                            name: t,
-                            description: toolObj.description,
-                            inputSchema: toolObj.inputSchema,
-                            parameters: toolObj.parameters
-                        };
-                    })
-                };
-
-                try {
-                    mkdirSync(traceDir, { recursive: true });
-                    writeFileSync(tracePath, JSON.stringify(traceContent, null, 2));
-                    logger.error(`[${this.role}] LLM execution failed (Status: ${error.statusCode || 'N/A'}). Detailed trace written to: ${tracePath}`, error);
-                } catch (logErr) {
-                    logger.error(`[${this.role}] Failed to write trace file`, logErr);
-                }
-
-                throw new Error(`LLM Error (${error.name}: ${detailedMessage}${error.statusCode ? ` | Status: ${error.statusCode}` : ''}). Trace: ${tracePath}`);
+                throw this.writeLlmErrorTrace(error, messages, workspacePath, context?.pearlId);
             }
 
-            // Accumulate Usage
             if (result.usage) {
                 totalUsage.inputTokens += result.usage.inputTokens || 0;
                 totalUsage.outputTokens += result.usage.outputTokens || 0;
                 totalUsage.totalTokens += result.usage.totalTokens || 0;
             }
 
-            // Construct Assistant Message from result
-            // We must manually add the assistant's response to history so the subsequent tool-result message is valid.
             const assistantContent: (TextPart | ToolCallPart)[] = [];
-            if (result.text) {
-                assistantContent.push({ type: "text", text: result.text });
-            }
+            if (result.text) assistantContent.push({ type: "text", text: result.text });
             if (result.toolCalls && result.toolCalls.length > 0) {
                 assistantContent.push(
                     ...result.toolCalls.map((tc) => ({
@@ -516,64 +734,30 @@ export abstract class CoreAgent {
                 );
             }
 
-            // Only push if there is content
             if (assistantContent.length > 0) {
-                // Size Check (Basic estimation)
                 const contentStr = JSON.stringify(assistantContent);
                 if (contentStr.length > maxMessageSize) {
-                    logger.warn(`[${this.role}] Message size ${contentStr.length} exceeds limit ${maxMessageSize}. Truncating logic not fully implemented for mixed content, but proceeding.`);
-                    // TODO: Implement smart truncation for assistant messages if needed
+                    logger.warn(
+                        `[${this.role}] Message size ${contentStr.length} exceeds limit ${maxMessageSize}.`,
+                    );
                 }
                 messages.push({ role: "assistant", content: assistantContent });
             }
 
             finalResult = result.text;
-
-            // Log output
-            if (result.text) {
-                logger.info(`[${this.role}] Output`, { text: result.text });
-            }
+            if (result.text) logger.info(`[${this.role}] Output`, { text: result.text });
 
             const toolCalls = result.toolCalls;
-
-            // If no tools, we might be done
             if (!toolCalls || toolCalls.length === 0) {
-                // AGENT ENCOURAGEMENT: If the agent provides text but no tool calls,
-                // and we require explicit completion, remind them up to maxCompletionRetries times.
-                if (
-                    this.requiresExplicitCompletion &&
-                    !completionToolCalled
-                ) {
+                if (this.requiresExplicitCompletion && !completionToolCalled) {
                     completionRetryCount++;
                     if (completionRetryCount <= maxCompletionRetries) {
                         logger.info(
                             `[${this.role}] Agent exited without completion tool. Providing reminder ${completionRetryCount}/${maxCompletionRetries}.`,
                         );
-
-                        let hint = `# MANDATORY COMPLETION PROTOCOL
-You provided a response but did not call a completion tool. 
-To finalize your work, you MUST call exactly one of: \`submit_work\`, \`approve_work\`, \`reject_work\`, or \`fail_work\`.
-
-**Text-only responses are NOT accepted as task completion.** 
-If you are finished, submit your work now. If you are still working, continue with your next tool call.`;
-
-                        // On subsequent retries, inject tool documentation to help a "lost" agent
-                        if (completionRetryCount > 1) {
-                            const completionTools = Object.keys(this.tools).filter(t =>
-                                t.includes("submit_work") || t.includes("approve_work") || t.includes("reject_work")
-                            );
-                            const primaryTool = completionTools[0];
-                            if (primaryTool) {
-                                hint += `\n\n### Tool Schema Reference: ${primaryTool}
-\`\`\`json
-${JSON.stringify(this.schemas[primaryTool], null, 2)}
-\`\`\``;
-                            }
-                        }
-
                         messages.push({
                             role: "user",
-                            content: hint,
+                            content: this.buildCompletionHint(completionRetryCount),
                         });
                         continue;
                     }
@@ -581,283 +765,21 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                 break;
             }
 
-            // RESET Completion Retry Count: If the agent actually called tools, they are working.
-            if (toolCalls && toolCalls.length > 0) {
-                completionRetryCount = 0;
-            }
-
-            // Execute tools
+            completionRetryCount = 0;
             const toolResults: ToolResultPart[] = [];
-            // Reset finished state for this turn (or maybe not? Logic check: finished breaks loop anyway.
-            // But we promoted 'finished' to outer scope. If we set it true here, we break.
-            // Wait, we need to ensure we don't re-declare it.
-
             for (const tc of toolCalls) {
-                logger.info(`[${this.role}] Executing tool: ${tc.toolName}`, {
-                    tool: tc.toolName,
-                    full_tc: tc,
-                });
-                context?.onUpdate?.({
-                    kind: "tool_call",
-                    toolName: tc.toolName,
-                    toolCallId: tc.toolCallId,
-                    status: "running",
-                    content: JSON.stringify(tc.input ?? {}).slice(0, 300),
-                });
-
-                let toolName = tc.toolName;
-                let toolItem = this.tools[toolName];
-
-                if (!toolItem && toolName.length >= 5) {
-                    const matches = Object.keys(this.tools).filter(
-                        (k) => k.endsWith(`_${toolName}`) || k.endsWith(`-${toolName}`),
-                    );
-                    if (matches.length === 1 && matches[0]) {
-                        const resolvedName = matches[0];
-                        logger.info(
-                            `[${this.role}] Auto-resolved tool ${toolName} to ${resolvedName}`,
-                        );
-                        toolName = resolvedName;
-                        toolItem = this.tools[toolName] || this.dynamicTools[toolName];
-                    } else {
-                        toolItem = this.dynamicTools[toolName] || this.tools[toolName];
-                    }
-                }
-
-                if (!toolItem) {
-                    const hint = toolName.includes("read_file")
-                        ? "Did you mean `filesystem_read_text_file`?"
-                        : toolName.includes("write_file")
-                            ? "Did you mean `filesystem_write_text_file`?"
-                            : "";
-                    toolResults.push({
-                        type: "tool-result",
-                        toolCallId: tc.toolCallId,
-                        toolName: tc.toolName,
-                        output: {
-                            type: "error-text",
-                            value: `Tool ${tc.toolName} not found. ${hint}`,
-                        },
-                    } as ToolResultPart);
-                    continue;
-                }
-
-                if (!toolItem.execute) {
-                    toolResults.push({
-                        type: "tool-result",
-                        toolCallId: tc.toolCallId,
-                        toolName: tc.toolName,
-                        output: {
-                            type: "error-text",
-                            value: `Tool ${tc.toolName} has no execute method`,
-                        },
-                    } as ToolResultPart);
-                    continue;
-                }
-
-                try {
-                    // Internal execution
-                    // Strictly validate input against schema if it's a Zod schema
-                    const schema = this.schemas[toolName];
-
-                    const validatedInput =
-                        schema && "parse" in schema && typeof schema.parse === "function"
-                            ? schema.parse(tc.input)
-                            : tc.input;
-                    const toolContext = {
-                        toolCallId: tc.toolCallId,
-                        messages,
-                        ...(context || {}),
-                    };
-                    // --- ENFORCEMENT POINT (Input) ---
-                    const perm = await this.checkPermissions(
-                        toolName,
-                        validatedInput as Record<string, unknown>,
-                        workspacePath,
-                    );
-                    if (!perm.allowed) {
-                        logger.warn(
-                            `[${this.role}] Permission denied for ${toolName}: ${perm.error}`,
-                        );
-                        toolResults.push({
-                            type: "tool-result",
-                            toolCallId: tc.toolCallId,
-                            toolName: tc.toolName,
-                            output: {
-                                type: "error-text",
-                                value: `Permission Denied: ${perm.error}`,
-                            },
-                        } as ToolResultPart);
-                        continue;
-                    }
-
-                    // Inject Excludes for Search/Tree
-                    if (
-                        toolName.includes("search_files") ||
-                        toolName.includes("directory_tree") ||
-                        toolName.includes("list_directory")
-                    ) {
-                        const projectContext = await getProjectContext().resolveContext(
-                            workspacePath,
-                            workspacePath,
-                        );
-
-                        const ignored = getIgnoredPatterns();
-                        // Backward compatibility: If frontmatter is missing, use basic system patterns
-                        const frontmatterExcludes = projectContext?.config.frontmatter
-                            ? [...(projectContext.config.frontmatter.forbidden || []), ...(projectContext.config.frontmatter.ignore || [])]
-                            : [".git/**", "node_modules/**", ".env", ".DS_Store"];
-
-                        const excludes = Array.from(new Set([...ignored, ...frontmatterExcludes]));
-
-                        if (excludes.length > 0) {
-                            // biome-ignore lint/suspicious/noExplicitAny: Input is dynamic
-                            const input = validatedInput as any;
-                            input.excludePatterns = excludes;
-                        }
-                    }
-                    // -------------------------
-
-                    // biome-ignore lint/suspicious/noExplicitAny: Context and tool mapping is dynamic
-                    const output = await (toolItem as any).execute(validatedInput, {
-                        ...toolContext,
-                        pearlsClient: this.pearlsClient,
-                    } as any);
-
-                    // --- ENFORCEMENT POINT (Output) ---
-                    if (
-                        toolName.includes("list_directory") &&
-                        // biome-ignore lint/suspicious/noExplicitAny: Output is dynamic
-                        (output as any).content &&
-                        // biome-ignore lint/suspicious/noExplicitAny: Output content should be array
-                        Array.isArray((output as any).content)
-                    ) {
-                        const projectContext = await getProjectContext().resolveContext(
-                            workspacePath,
-                            workspacePath,
-                        );
-                        if (projectContext?.config.frontmatter?.forbidden) {
-                            const forbidden = projectContext.config.frontmatter.forbidden;
-                            // biome-ignore lint/suspicious/noExplicitAny: Part is dynamic
-                            (output as any).content = (output as any).content.map((part: any) => {
-                                if (part.type === "text" && part.text) {
-                                    const lines = part.text.split("\n");
-                                    const filteredLines = lines.filter((line: string) => {
-                                        // Line format is typically "[DIR] name" or "[FILE] name"
-                                        // Or just standard ls output.
-                                        // We check if the line contains any forbidden pattern
-                                        for (const pattern of forbidden) {
-                                            // Strip prefixes like "[FILE] " or "[DIR] " before matching
-                                            const cleanLine = line.replace(/^\[(FILE|DIR)\]\s+/, "").trim();
-                                            if (
-                                                minimatch(cleanLine, pattern, { dot: true, matchBase: true })
-                                            )
-                                                return false;
-                                        }
-                                        return true;
-                                    });
-                                    return { type: "text", text: filteredLines.join("\n") };
-                                }
-                                return part;
-                            });
-                        }
-                    }
-                    // -------------------------
-
-                    // Check for explicit finish signals if tool returns them?
-                    // Not standard, but we can convention.
-                    // Or check specific tool names.
-                    const completionTools = [
-                        "submit_work",
-                        "approve_work",
-                        "reject_work",
-                        "fail_work",
-                        "enqueue_task",
-                        "ask_decision",
-                    ];
-                    if (completionTools.includes(toolName)) {
-                        finished = true;
-                        completionToolCalled = true;
-                    }
-
-                    // --- AUDIT LOGGING ---
-                    // Check for 'audit' field in output
-                    if (output && typeof output === 'object' && (output as Record<string, unknown>).audit) {
-                        const auditMsg = (output as Record<string, unknown>).audit;
-                        if (typeof auditMsg === 'string') {
-                            auditLogs.push(auditMsg);
-                        }
-                    }
-                    // ---------------------
-
-                    // --- TRUNCATION & OFFLOADING LOGIC ---
-                    let toolOutputValue = typeof output === "string" ? output : JSON.stringify(output);
-
-                    // We check if we should offload to memory instead of truncating
-                    const offloadThreshold = config.context?.offloadThresholds?.[toolName] || maxToolResponseSize;
-
-                    if (toolOutputValue.length > offloadThreshold) {
-                        logger.info(`[${this.role}] Tool ${toolName} output (${toolOutputValue.length} chars) exceeds threshold (${offloadThreshold}). Offloading to memory.`);
-                        const memoryId = await getToolResultMemory().store(context?.pearlId || "default", toolOutputValue);
-                        toolOutputValue = `--- TOOL RESULT OFFLOADED ---\nThe result from '${toolName}' was too large and has been offloaded to Citadel Memory.\nResult ID: ${memoryId}\n\nYou MUST use the 'inspect_result' tool with this ID to query or analyze the content.`;
-                    } else if (toolOutputValue.length > maxToolResponseSize) {
-                        const truncated = toolOutputValue.substring(0, maxToolResponseSize);
-                        toolOutputValue = `${truncated}\n... [Output truncated. Total size: ${toolOutputValue.length} characters (Limit: ${maxToolResponseSize})]`;
-                        logger.warn(`[${this.role}] Tool ${toolName} output truncated from ${toolOutputValue.length} to ${maxToolResponseSize}`);
-                    }
-                    // ------------------------
-                    logger.info(`[${this.role}] Tool ${toolName} finished`, {
-                        tool: toolName,
-                        input: tc.input,
-                        output: smartTruncate(output, 500),
-                        size: toolOutputValue.length
-                    });
-
-                    const toolOutput = { type: "text" as const, value: toolOutputValue };
-                    context?.onUpdate?.({
-                        kind: "tool_result",
-                        toolName,
-                        toolCallId: tc.toolCallId,
-                        status: "completed",
-                        content: toolOutputValue.slice(0, 500),
-                    });
-
-                    toolResults.push({
-                        type: "tool-result",
-                        toolCallId: tc.toolCallId,
-                        toolName: tc.toolName,
-                        output: toolOutput,
-                    } as ToolResultPart);
-                } catch (error: unknown) {
-                    let errorMessage =
-                        error instanceof Error ? error.message : String(error);
-
-                    // Enhanced Zod Error Handling
-                    if (error instanceof z.ZodError) {
-                        const _schemaDescription = (
-                            toolItem as { inputSchema?: { description?: string } }
-                        ).inputSchema
-                            ? JSON.stringify(
-                                (toolItem as { inputSchema?: { description?: string } })
-                                    .inputSchema?.description || "See tool definition",
-                            ) // Basic schema hint
-                            : "No schema available";
-
-                        const formattedIssues = error.issues
-                            .map((i) => `${i.path.join(".")}: ${i.message}`)
-                            .join("; ");
-                        errorMessage = `Validation Error: Invalid arguments. Issues: [${formattedIssues}]. Please correct your input and retry.`;
-                    }
-
-                    logger.error(`[${this.role}] Tool execution failed: ${tc.toolName}`, {
-                        error: errorMessage,
-                    });
-                    toolResults.push({
-                        type: "tool-result",
-                        toolCallId: tc.toolCallId,
-                        toolName: tc.toolName,
-                        output: { type: "error-text", value: errorMessage },
-                    } as ToolResultPart);
+                const step = await this.executeSingleToolCall(
+                    tc,
+                    messages,
+                    context,
+                    workspacePath,
+                    maxToolResponseSize,
+                    auditLogs,
+                );
+                toolResults.push(step.toolResult);
+                if (step.finished) {
+                    finished = true;
+                    completionToolCalled = true;
                 }
             }
 
@@ -869,8 +791,12 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
             }
 
             if (i === 49) {
-                logger.warn(`[${this.role}] Agent reached maximum step limit (50 steps) for ${context?.pearlId || "unknown"}`);
-                throw new AgentStepLimitReachedError(`Agent reached maximum step limit (50 steps) without explicit completion.`);
+                logger.warn(
+                    `[${this.role}] Agent reached maximum step limit (50 steps) for ${context?.pearlId || "unknown"}`,
+                );
+                throw new AgentStepLimitReachedError(
+                    `Agent reached maximum step limit (50 steps) without explicit completion.`,
+                );
             }
         }
 
