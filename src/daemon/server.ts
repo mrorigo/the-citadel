@@ -17,6 +17,8 @@ import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
 import { CitadelMcpHandler } from "./mcp-server";
+import { discoverPresetModels } from "./model-discovery";
+import { handlePearlRoutes as dispatchPearlRoutes } from "./pearl-routes";
 
 export interface ProjectContextBundle {
 	conductor: Conductor;
@@ -127,65 +129,7 @@ export class DaemonServer {
 		if (!forceRefresh && cached && Date.now() - cached.fetchedAt < 60_000) {
 			return cached.models;
 		}
-
-		let models: string[] = [];
-		if (preset === "ollama-opencode") {
-			const res = spawnSync("ollama", ["ls"], { encoding: "utf-8", timeout: 5000 });
-			if (res.status === 0 && res.stdout) {
-				models = res.stdout
-					.split("\n")
-					.slice(1)
-					.map((line) => line.trim().split(/\s+/)[0] || "")
-					.filter((name) => name.length > 0);
-			}
-		} else if (preset === "opencode") {
-			const res = spawnSync("opencode", ["models"], { encoding: "utf-8", timeout: 8000 });
-			if (res.status === 0 && res.stdout) {
-				models = res.stdout
-					.split("\n")
-					.map((line) => line.trim())
-					.filter((line) => line.length > 0 && line.includes("/") && !line.includes(" "));
-			}
-		} else if (preset === "codex") {
-			const curated = [
-				"gpt-6.3-astra",
-				"gpt-6.2-astra",
-				"gpt-6.2-sol",
-				"gpt-6.1-terra",
-				"gpt-6.1-sol",
-				"gpt-6-astra",
-				"gpt-6-sol",
-				"gpt-6-luna",
-			];
-			const codexConfigPath = join(homedir(), ".codex", "config.toml");
-			let configured: string | null = null;
-			if (existsSync(codexConfigPath)) {
-				try {
-					const raw = readFileSync(codexConfigPath, "utf-8");
-					const match = raw.match(/^\s*model\s*=\s*"([^"]+)"/m);
-					if (match?.[1]) configured = match[1].trim();
-				} catch {
-					// ignore unreadable config
-				}
-			}
-			models = configured
-				? [configured, ...curated.filter((m) => m !== configured)]
-				: curated;
-		} else if (preset === "claude-code") {
-			models = [
-				"claude-opus-5-5",
-				"claude-sonnet-5-5",
-				"claude-haiku-5-5",
-				"claude-fable-5-2",
-				"opus",
-				"sonnet",
-				"haiku",
-			];
-		} else if (preset === "gemini") {
-			models = ["gemini-2.5-pro", "gemini-2.5-flash"];
-		}
-
-		const deduped = Array.from(new Set(models));
+		const deduped = discoverPresetModels(preset);
 		this.modelCache.set(preset, { models: deduped, fetchedAt: Date.now() });
 		return deduped;
 	}
@@ -494,237 +438,21 @@ export class DaemonServer {
 		path: string,
 		method: string,
 	): Promise<Response | null> {
-			// POST /api/pearls (Quick Task creation without requiring a formula)
-			if (method === "POST" && path === "/api/pearls") {
-				const body = (await req.json()) as {
-					title?: string;
-					description?: string;
-					priority?: 0 | 1 | 2 | 3 | 4;
-					labels?: string[];
-					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
-					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
-					model?: string;
-				};
-				if (!body.title?.trim()) {
-					return this.json({ error: "Missing required field: title" }, 400);
-				}
-				const context: Record<string, unknown> = {};
-				if (body.runtime || body.acpPreset || body.model) {
-					context.runtime_override = {
-						runtime: body.runtime,
-						acpPreset: body.acpPreset,
-						model: body.model,
-					};
-				}
-				const pearl = await this.pearls.create(body.title.trim(), {
-					description: body.description?.trim() || undefined,
-					priority: body.priority ?? 2,
-					labels: body.labels,
-					context: Object.keys(context).length > 0 ? context : undefined,
-				});
-				this.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl });
-				return this.json({ pearl }, 201);
-			}
-
-			// GET /api/pearls
-			if (method === "GET" && path === "/api/pearls") {
-				if (!this.hasCustomPearls && !existsSync(join(this.brainRootDir, ".pearls"))) {
-					return this.json({ pearls: [], tickets: [] });
-				}
-				const statusParam = url.searchParams.get("status");
-				let pearls: Awaited<ReturnType<PearlsClient["getAll"]>>;
-				if (statusParam) {
-					const parsedStatus = PearlStatusSchema.safeParse(statusParam);
-					if (!parsedStatus.success) {
-						return this.json({ error: `Invalid status filter: ${statusParam}` }, 400);
-					}
-					pearls = await this.pearls.list(parsedStatus.data);
-				} else {
-					pearls = await this.pearls.getAll();
-				}
-				const tickets = this.queue.getAllTickets();
-				return this.json({ pearls, tickets });
-			}
-
-			// GET /api/pearls/:id/diff
-			const diffMatch = path.match(/^\/api\/pearls\/([^/]+)\/diff$/);
-			if (method === "GET" && diffMatch?.[1]) {
-				const id = decodeURIComponent(diffMatch[1]);
-				const pearl = await this.pearls.get(id);
-				const moleculeId = pearl.parent || pearl.id;
-				const wt = this.worktrees?.get(moleculeId);
-				const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : this.brainRootDir;
-
-				// Determine best base ref (main, master, or HEAD)
-				let baseRef = "HEAD";
-				for (const candidate of ["origin/main", "main", "master"]) {
-					const check = spawnSync("git", ["rev-parse", "--verify", "--quiet", candidate], { cwd });
-					if (check.status === 0) {
-						baseRef = candidate;
-						break;
-					}
-				}
-
-				const rangeArgs = baseRef === "HEAD" ? ["diff", "HEAD"] : ["diff", `${baseRef}...HEAD`];
-				let diffRes = spawnSync("git", rangeArgs, { cwd, encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 });
-				let filesRes = spawnSync("git", [...rangeArgs, "--name-only"], { cwd, encoding: "utf-8" });
-
-				// If committed diff is empty (e.g. uncommitted working tree edits), fall back to working tree diff
-				if (!diffRes.stdout?.trim()) {
-					diffRes = spawnSync("git", ["diff", "HEAD"], { cwd, encoding: "utf-8", maxBuffer: 5 * 1024 * 1024 });
-					filesRes = spawnSync("git", ["diff", "HEAD", "--name-only"], { cwd, encoding: "utf-8" });
-				}
-
-				const files = (filesRes.stdout || "")
-					.split("\n")
-					.map((f) => f.trim())
-					.filter(Boolean);
-
-				return this.json({
-					pearlId: id,
-					cwd,
-					branch: wt?.branch || null,
-					baseRef,
-					files,
-					diff: diffRes.stdout || "",
-				});
-			}
-
-			// GET /api/pearls/:id
-			const pearlDetailMatch = path.match(/^\/api\/pearls\/([^/]+)$/);
-			if (method === "GET" && pearlDetailMatch?.[1]) {
-				const id = decodeURIComponent(pearlDetailMatch[1]);
-				const pearl = await this.pearls.get(id);
-				const comments = await this.pearls.listComments(id).catch(() => []);
-				const latestTicket = this.queue.getLatestTicket(id);
-				const activeTicket = this.queue.getActiveTicket(id);
-				return this.json({ pearl, comments, latestTicket, activeTicket });
-			}
-
-			// POST /api/pearls/:id/transition
-			const transitionMatch = path.match(/^\/api\/pearls\/([^/]+)\/transition$/);
-			if (method === "POST" && transitionMatch?.[1]) {
-				const id = decodeURIComponent(transitionMatch[1]);
-				const body = (await req.json()) as {
-					status: PearlStatus;
-					acceptance_test?: string;
-					labels?: string[];
-				};
-				const parsedStatus = PearlStatusSchema.safeParse(body.status);
-				if (!parsedStatus.success) {
-					return this.json({ error: `Invalid target status: ${body.status}` }, 400);
-				}
-				const updated = await this.pearls.update(id, {
-					status: parsedStatus.data,
-					acceptance_test: body.acceptance_test,
-					labels: body.labels,
-				});
-				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
-				return this.json({ pearl: updated });
-			}
-
-			// POST /api/pearls/:id/decision
-			const decisionMatch = path.match(/^\/api\/pearls\/([^/]+)\/decision$/);
-			if (method === "POST" && decisionMatch?.[1]) {
-				const id = decodeURIComponent(decisionMatch[1]);
-				const body = (await req.json()) as {
-					optionId?: string;
-					freeText?: string;
-					resolvedBy?: string;
-					recordAdr?: boolean;
-				};
-				const current = await this.pearls.get(id);
-				const resolution = {
-					option_id: body.optionId,
-					free_text: body.freeText,
-					resolved_by: body.resolvedBy || "human",
-					resolved_at: new Date().toISOString(),
-					record_adr: body.recordAdr === true,
-				};
-				const existingContext = current.context || {};
-				const history = Array.isArray(existingContext.decisions)
-					? [...(existingContext.decisions as unknown[]), resolution]
-					: [resolution];
-
-				const updated = await this.pearls.update(id, {
-					status: "open",
-					context: {
-						...existingContext,
-						last_decision: resolution,
-						decisions: history,
-					},
-					// @ts-expect-error remove_labels is supported by PearlsClient.update
-					remove_labels: ["hitl", "escalation", "needs_human"],
-				});
-				await this.pearls.addComment(
-					id,
-					`Decision resolved by ${resolution.resolved_by}: ${body.optionId || body.freeText || "(empty)"}`,
-				);
-
-				if (body.recordAdr) {
-					const pending = existingContext.pending_decision as
-						| { question?: string; context_refs?: string[] }
-						| undefined;
-					const brain = new BrainIndex(this.brainRootDir);
-					try {
-						brain.recordDecision({
-							title: current.title,
-							question: pending?.question || current.title,
-							chosenOption: body.optionId || body.freeText || "(custom)",
-							resolvedBy: resolution.resolved_by,
-							pearlId: id,
-							paths: pending?.context_refs || [],
-						});
-					} finally {
-						brain.close();
-					}
-				}
-
-				this.conductor.emitEvent("decision:resolved", { pearlId: id, resolution });
-				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
-				return this.json({ pearl: updated, resolution });
-			}
-
-			// POST /api/pearls/:id/followup
-			const followupMatch = path.match(/^\/api\/pearls\/([^/]+)\/followup$/);
-			if (method === "POST" && followupMatch?.[1]) {
-				const id = decodeURIComponent(followupMatch[1]);
-				const body = (await req.json()) as { message?: string; author?: string };
-				const message = body.message?.trim();
-				if (!message) {
-					return this.json({ error: "Missing required field: message" }, 400);
-				}
-				const current = await this.pearls.get(id);
-				const author = body.author || "human";
-				const existingContext = current.context || {};
-				const followUps = Array.isArray(existingContext.follow_ups)
-					? [...(existingContext.follow_ups as unknown[])]
-					: [];
-				followUps.push({ author, message, created_at: new Date().toISOString() });
-
-				const updated = await this.pearls.update(id, {
-					status: "open",
-					context: {
-						...existingContext,
-						follow_up_message: message,
-						follow_ups: followUps,
-					},
-				});
-				await this.pearls.addComment(id, `[Follow-up from ${author}] ${message}`);
-				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
-				return this.json({ pearl: updated });
-			}
-
-			// POST /api/pearls/:id/reset
-			const resetMatch = path.match(/^\/api\/pearls\/([^/]+)\/reset$/);
-			if (method === "POST" && resetMatch?.[1]) {
-				const id = decodeURIComponent(resetMatch[1]);
-				this.queue.resetPearl(id);
-				const updated = await this.pearls.update(id, { status: "open" });
-				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
-				return this.json({ pearl: updated, reset: true });
-			}
-			return null;
+		return dispatchPearlRoutes(
+			{
+				pearls: this.pearls,
+				queue: this.queue,
+				conductor: this.conductor,
+				worktrees: this.worktrees,
+				brainRootDir: this.brainRootDir,
+				hasCustomPearls: this.hasCustomPearls,
+				json: (data, status) => this.json(data, status),
+			},
+			req,
+			url,
+			path,
+			method,
+		);
 	}
 
 	private async handleWorkflowRoutes(

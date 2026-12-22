@@ -12,6 +12,7 @@ import {
 import { minimatch } from "minimatch";
 import { z } from "zod";
 import { getConfig } from "../config";
+import { checkToolPermissions, filterListDirectoryOutput } from "./agent-permissions";
 import type { AgentRole } from "../config/schema";
 import { getMCPService } from "../services/mcp";
 import { getProjectContext } from "../services/project-context";
@@ -189,122 +190,7 @@ export abstract class CoreAgent {
         args: Record<string, unknown>,
         workspacePath?: string,
     ): Promise<{ allowed: boolean; error?: string }> {
-        // 1. Identify target paths
-        const targets: string[] = [];
-        if (!args || typeof args !== 'object') return { allowed: true };
-
-        if ('paths' in args && Array.isArray(args.paths)) {
-            targets.push(...(args.paths as string[]));
-        }
-        if (args.path && typeof args.path === "string") targets.push(args.path);
-        if (args.source && typeof args.source === "string")
-            targets.push(args.source);
-        if (args.destination && typeof args.destination === "string")
-            targets.push(args.destination);
-
-        if (targets.length === 0 && !toolName.includes("run_command"))
-            return { allowed: true };
-
-        const cwd = workspacePath || process.cwd();
-        const projectContext = await getProjectContext().resolveContext(cwd, cwd);
-
-        // Backward compatibility: Fallback to sensible defaults if frontmatter is missing
-        const fm = projectContext?.config.frontmatter || {
-            ignore: [".git/**", "node_modules/**", ".env", ".DS_Store"],
-            forbidden: [".git/**", "node_modules/**"],
-            read_only: []
-        };
-
-        const { ignore, read_only, forbidden } = fm;
-
-        // Helper to check globs
-        const matches = (path: string, patterns: string[]) => {
-            for (const pattern of patterns) {
-                if (minimatch(path, pattern, { dot: true })) return true; // Standard glob match
-                if (path.includes(pattern)) return true; // Simple substring match for safety
-            }
-            return false;
-        };
-
-        // Check Targets
-        const autonomyProtected = getConfig().autonomy?.requireHumanApprovalOn || [];
-        const isWrite =
-            toolName.includes("write") ||
-            toolName.includes("edit") ||
-            toolName.includes("delete");
-
-        for (const target of targets) {
-            // Protected autonomy paths require explicit human approval via ask_decision
-            if (isWrite && autonomyProtected.length > 0 && matches(target, autonomyProtected)) {
-                return {
-                    allowed: false,
-                    error: `Modification of protected path '${target}' requires human approval. Call ask_decision before modifying this file.`,
-                };
-            }
-
-            // Forbidden
-            if (forbidden && matches(target, forbidden)) {
-                return {
-                    allowed: false,
-                    error: `Access to '${target}' is FORBIDDEN by AGENTS.md`,
-                };
-            }
-
-            // Read Only (Write Protection)
-            if (read_only && matches(target, read_only)) {
-                if (isWrite) {
-                    return {
-                        allowed: false,
-                        error: `Modification of '${target}' is READ-ONLY by AGENTS.md`,
-                    };
-                }
-            }
-
-            // Ignore (Visibility Protection)
-            if (ignore && matches(target, ignore)) {
-                const isRead =
-                    toolName.includes("read") ||
-                    toolName.includes("list") ||
-                    toolName.includes("search");
-                if (isRead) {
-                    // We could return allowed: false, OR we could silently filter.
-                    // The spec says "Treated as non-existent".
-                    // For a direct read, that means "Not Found" error is appropriate (or just blocked).
-                    return {
-                        allowed: false,
-                        error: `File '${target}' is IGNORED (hidden) by AGENTS.md`,
-                    };
-                }
-            }
-        }
-
-        // Check Command Strings (Heuristic)
-        if (toolName.includes("run_command") && args.command) {
-            const cmd = args.command as string;
-            if (forbidden) {
-                for (const pat of forbidden) {
-                    if (cmd.includes(pat))
-                        return {
-                            allowed: false,
-                            error: `Command contains forbidden pattern '${pat}'`,
-                        };
-                }
-            }
-            if (read_only) {
-                // For read-only, we must assume commands are writes unless we know otherwise?
-                // Or just block if they touch read-only files?
-                // Let's be conservative: if a command explicitly references a read-only file, block it to be safe.
-                for (const pat of read_only) {
-                    if (cmd.includes(pat))
-                        return {
-                            allowed: false,
-                            error: `Command references read-only file '${pat}'`,
-                        };
-                }
-            }
-        }
-
-        return { allowed: true };
+        return checkToolPermissions(toolName, args, workspacePath);
     }
 
     /**
@@ -448,24 +334,6 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
         return { toolName, toolItem };
     }
 
-    private async filterListDirectoryOutput(output: any, workspacePath: string): Promise<void> {
-        if (!output?.content || !Array.isArray(output.content)) return;
-        const projectContext = await getProjectContext().resolveContext(workspacePath, workspacePath);
-        const forbidden = projectContext?.config.frontmatter?.forbidden;
-        if (!forbidden) return;
-
-        output.content = output.content.map((part: any) => {
-            if (part.type !== "text" || !part.text) return part;
-            const filteredLines = part.text.split("\n").filter((line: string) => {
-                const cleanLine = line.replace(/^\[(FILE|DIR)\]\s+/, "").trim();
-                return !forbidden.some((pattern: string) =>
-                    minimatch(cleanLine, pattern, { dot: true, matchBase: true }),
-                );
-            });
-            return { type: "text", text: filteredLines.join("\n") };
-        });
-    }
-
     private async executeSingleToolCall(
         tc: { toolCallId: string; toolName: string; input: unknown },
         messages: ModelMessage[],
@@ -555,7 +423,7 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
             });
 
             if (toolName.includes("list_directory")) {
-                await this.filterListDirectoryOutput(output, workspacePath);
+                await filterListDirectoryOutput(output, workspacePath);
             }
 
             const completionTools = [

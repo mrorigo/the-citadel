@@ -1,0 +1,279 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { BrainIndex } from "../core/brain";
+import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
+import type { WorkQueue } from "../core/queue";
+import type { Conductor } from "../services/conductor";
+import type { WorktreeManager } from "../services/worktree-manager";
+
+export interface PearlRouteContext {
+	pearls: PearlsClient;
+	queue: WorkQueue;
+	conductor: Conductor;
+	worktrees?: WorktreeManager;
+	brainRootDir: string;
+	hasCustomPearls: boolean;
+	json: (data: unknown, status?: number) => Response;
+}
+
+async function handlePearlReadWriteRoutes(
+	ctx: PearlRouteContext,
+	req: Request,
+	url: URL,
+	path: string,
+	method: string,
+): Promise<Response | null> {
+	if (method === "POST" && path === "/api/pearls") {
+		const body = (await req.json()) as {
+			title?: string;
+			description?: string;
+			priority?: 0 | 1 | 2 | 3 | 4;
+			labels?: string[];
+			runtime?: "ai-sdk" | "acp" | "docker-sandbox";
+			acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
+			model?: string;
+		};
+		if (!body.title?.trim()) {
+			return ctx.json({ error: "Missing required field: title" }, 400);
+		}
+		const context: Record<string, unknown> = {};
+		if (body.runtime || body.acpPreset || body.model) {
+			context.runtime_override = {
+				runtime: body.runtime,
+				acpPreset: body.acpPreset,
+				model: body.model,
+			};
+		}
+		const pearl = await ctx.pearls.create(body.title.trim(), {
+			description: body.description?.trim() || undefined,
+			priority: body.priority ?? 2,
+			labels: body.labels,
+			context: Object.keys(context).length > 0 ? context : undefined,
+		});
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl });
+		return ctx.json({ pearl }, 201);
+	}
+
+	if (method === "GET" && path === "/api/pearls") {
+		if (!ctx.hasCustomPearls && !existsSync(join(ctx.brainRootDir, ".pearls"))) {
+			return ctx.json({ pearls: [], tickets: [] });
+		}
+		const statusParam = url.searchParams.get("status");
+		let pearls: Awaited<ReturnType<PearlsClient["getAll"]>>;
+		if (statusParam) {
+			const parsedStatus = PearlStatusSchema.safeParse(statusParam);
+			if (!parsedStatus.success) {
+				return ctx.json({ error: `Invalid status filter: ${statusParam}` }, 400);
+			}
+			pearls = await ctx.pearls.list(parsedStatus.data);
+		} else {
+			pearls = await ctx.pearls.getAll();
+		}
+		const tickets = ctx.queue.getAllTickets();
+		return ctx.json({ pearls, tickets });
+	}
+
+	const diffMatch = path.match(/^\/api\/pearls\/([^/]+)\/diff$/);
+	if (method === "GET" && diffMatch?.[1]) {
+		const id = decodeURIComponent(diffMatch[1]);
+		const pearl = await ctx.pearls.get(id);
+		const moleculeId = pearl.parent || pearl.id;
+		const wt = ctx.worktrees?.get(moleculeId);
+		const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : ctx.brainRootDir;
+
+		let baseRef = "HEAD";
+		for (const candidate of ["origin/main", "main", "master"]) {
+			const check = spawnSync("git", ["rev-parse", "--verify", "--quiet", candidate], { cwd });
+			if (check.status === 0) {
+				baseRef = candidate;
+				break;
+			}
+		}
+
+		const rangeArgs = baseRef === "HEAD" ? ["diff", "HEAD"] : ["diff", `${baseRef}...HEAD`];
+		let diffRes = spawnSync("git", rangeArgs, {
+			cwd,
+			encoding: "utf-8",
+			maxBuffer: 5 * 1024 * 1024,
+		});
+		let filesRes = spawnSync("git", [...rangeArgs, "--name-only"], { cwd, encoding: "utf-8" });
+
+		if (!diffRes.stdout?.trim()) {
+			diffRes = spawnSync("git", ["diff", "HEAD"], {
+				cwd,
+				encoding: "utf-8",
+				maxBuffer: 5 * 1024 * 1024,
+			});
+			filesRes = spawnSync("git", ["diff", "HEAD", "--name-only"], { cwd, encoding: "utf-8" });
+		}
+
+		const files = (filesRes.stdout || "")
+			.split("\n")
+			.map((f) => f.trim())
+			.filter(Boolean);
+
+		return ctx.json({
+			pearlId: id,
+			cwd,
+			branch: wt?.branch || null,
+			baseRef,
+			files,
+			diff: diffRes.stdout || "",
+		});
+	}
+
+	const pearlDetailMatch = path.match(/^\/api\/pearls\/([^/]+)$/);
+	if (method === "GET" && pearlDetailMatch?.[1]) {
+		const id = decodeURIComponent(pearlDetailMatch[1]);
+		const pearl = await ctx.pearls.get(id);
+		const comments = await ctx.pearls.listComments(id).catch(() => []);
+		const latestTicket = ctx.queue.getLatestTicket(id);
+		const activeTicket = ctx.queue.getActiveTicket(id);
+		return ctx.json({ pearl, comments, latestTicket, activeTicket });
+	}
+
+	return null;
+}
+
+async function handlePearlActionRoutes(
+	ctx: PearlRouteContext,
+	req: Request,
+	path: string,
+	method: string,
+): Promise<Response | null> {
+	const transitionMatch = path.match(/^\/api\/pearls\/([^/]+)\/transition$/);
+	if (method === "POST" && transitionMatch?.[1]) {
+		const id = decodeURIComponent(transitionMatch[1]);
+		const body = (await req.json()) as {
+			status: PearlStatus;
+			acceptance_test?: string;
+			labels?: string[];
+		};
+		const parsedStatus = PearlStatusSchema.safeParse(body.status);
+		if (!parsedStatus.success) {
+			return ctx.json({ error: `Invalid target status: ${body.status}` }, 400);
+		}
+		const updated = await ctx.pearls.update(id, {
+			status: parsedStatus.data,
+			acceptance_test: body.acceptance_test,
+			labels: body.labels,
+		});
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated });
+	}
+
+	const decisionMatch = path.match(/^\/api\/pearls\/([^/]+)\/decision$/);
+	if (method === "POST" && decisionMatch?.[1]) {
+		const id = decodeURIComponent(decisionMatch[1]);
+		const body = (await req.json()) as {
+			optionId?: string;
+			freeText?: string;
+			resolvedBy?: string;
+			recordAdr?: boolean;
+		};
+		const current = await ctx.pearls.get(id);
+		const resolution = {
+			option_id: body.optionId,
+			free_text: body.freeText,
+			resolved_by: body.resolvedBy || "human",
+			resolved_at: new Date().toISOString(),
+			record_adr: body.recordAdr === true,
+		};
+		const existingContext = current.context || {};
+		const history = Array.isArray(existingContext.decisions)
+			? [...(existingContext.decisions as unknown[]), resolution]
+			: [resolution];
+
+		const updated = await ctx.pearls.update(id, {
+			status: "open",
+			context: {
+				...existingContext,
+				last_decision: resolution,
+				decisions: history,
+			},
+			// @ts-expect-error remove_labels is supported by PearlsClient.update
+			remove_labels: ["hitl", "escalation", "needs_human"],
+		});
+		await ctx.pearls.addComment(
+			id,
+			`Decision resolved by ${resolution.resolved_by}: ${body.optionId || body.freeText || "(empty)"}`,
+		);
+
+		if (body.recordAdr) {
+			const pending = existingContext.pending_decision as
+				| { question?: string; context_refs?: string[] }
+				| undefined;
+			const brain = new BrainIndex(ctx.brainRootDir);
+			try {
+				brain.recordDecision({
+					title: current.title,
+					question: pending?.question || current.title,
+					chosenOption: body.optionId || body.freeText || "(custom)",
+					resolvedBy: resolution.resolved_by,
+					pearlId: id,
+					paths: pending?.context_refs || [],
+				});
+			} finally {
+				brain.close();
+			}
+		}
+
+		ctx.conductor.emitEvent("decision:resolved", { pearlId: id, resolution });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, resolution });
+	}
+
+	const followupMatch = path.match(/^\/api\/pearls\/([^/]+)\/followup$/);
+	if (method === "POST" && followupMatch?.[1]) {
+		const id = decodeURIComponent(followupMatch[1]);
+		const body = (await req.json()) as { message?: string; author?: string };
+		const message = body.message?.trim();
+		if (!message) {
+			return ctx.json({ error: "Missing required field: message" }, 400);
+		}
+		const current = await ctx.pearls.get(id);
+		const author = body.author || "human";
+		const existingContext = current.context || {};
+		const followUps = Array.isArray(existingContext.follow_ups)
+			? [...(existingContext.follow_ups as unknown[])]
+			: [];
+		followUps.push({ author, message, created_at: new Date().toISOString() });
+
+		const updated = await ctx.pearls.update(id, {
+			status: "open",
+			context: {
+				...existingContext,
+				follow_up_message: message,
+				follow_ups: followUps,
+			},
+		});
+		await ctx.pearls.addComment(id, `[Follow-up from ${author}] ${message}`);
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated });
+	}
+
+	const resetMatch = path.match(/^\/api\/pearls\/([^/]+)\/reset$/);
+	if (method === "POST" && resetMatch?.[1]) {
+		const id = decodeURIComponent(resetMatch[1]);
+		ctx.queue.resetPearl(id);
+		const updated = await ctx.pearls.update(id, { status: "open" });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, reset: true });
+	}
+
+	return null;
+}
+
+export async function handlePearlRoutes(
+	ctx: PearlRouteContext,
+	req: Request,
+	url: URL,
+	path: string,
+	method: string,
+): Promise<Response | null> {
+	return (
+		(await handlePearlReadWriteRoutes(ctx, req, url, path, method)) ??
+		(await handlePearlActionRoutes(ctx, req, path, method))
+	);
+}

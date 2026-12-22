@@ -94,6 +94,7 @@ For E2E tests (`tests/e2e/`), we run the full `Conductor` loop in-process. To br
    - Lint: `bunx biome lint src/` (no `any` or `biome-ignore` in new code)
    - Unit tests: `bun test tests/unit/`
    - Structural quality: `slop-gate scan --working-tree`
+   - Complexity budget: Keep file complexity `< 500` and function complexity `< 100` (`ctree --files --functions --complexity-threshold 100 ./src`). Split along real module boundaries when a file approaches the ceiling.
 
 2. **Tool implementation**:
    - Tools must validate inputs using `zod`.
