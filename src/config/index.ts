@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import dotenv from "dotenv";
 import { logger } from "../core/logger";
@@ -23,6 +23,23 @@ export interface LoadConfigOptions {
 	allowDefault?: boolean;
 }
 
+function interpolateEnv(value: unknown): unknown {
+	if (typeof value === "string") {
+		return value.replace(/\$\{([A-Z0-9_]+)\}/g, (_match, key: string) => process.env[key] ?? "");
+	}
+	if (Array.isArray(value)) {
+		return value.map((item) => interpolateEnv(item));
+	}
+	if (value && typeof value === "object") {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(value)) {
+			out[k] = interpolateEnv(v);
+		}
+		return out;
+	}
+	return value;
+}
+
 export async function loadConfig(
 	options?: LoadConfigOptions,
 ): Promise<CitadelConfig> {
@@ -32,19 +49,17 @@ export async function loadConfig(
 	);
 	if (existing) return existing;
 
-	// Load .citadel/config.ts in baseDir
+	// Load .citadel/config.json in baseDir
 	const baseDir = options?.cwd || process.cwd();
-	const configPath = resolve(baseDir, ".citadel", "config.ts");
+	const configPath = resolve(baseDir, ".citadel", "config.json");
 	let userConfig: Partial<CitadelConfig> = {};
 
 	if (existsSync(configPath)) {
 		try {
-			// dynamic import
-			const mod = await import(configPath);
-			userConfig = mod.default || {};
-			// If they used defineConfig, it just returns the object
+			const raw = readFileSync(configPath, "utf-8");
+			userConfig = interpolateEnv(JSON.parse(raw)) as Partial<CitadelConfig>;
 		} catch (error) {
-			console.warn("Failed to load .citadel/config.ts:", error);
+			console.warn("Failed to load .citadel/config.json:", error);
 		}
 	} else if (options?.allowDefault) {
 		userConfig = {

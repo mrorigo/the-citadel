@@ -50,44 +50,46 @@ export function runCLI() {
 				console.log("✅ Created .citadel/ structure");
 
 				// 2. Scaffold Config
-				const configPath = join(citadelDir, "config.ts");
+				const configPath = join(citadelDir, "config.json");
 				try {
 					await access(configPath);
-					console.log("ℹ️  .citadel/config.ts already exists");
+					console.log("ℹ️  .citadel/config.json already exists");
 				} catch {
-					const configTemplate = `
-export default {
-    env: 'development',
-    providers: {
-        ollama: {
-            baseURL: 'http://localhost:11434/v1',
-            model: 'llama3:8b', // Default local model
-        },
-    },
-    agents: {
-        worker: {
-            provider: 'ollama',
-            model: 'llama3:8b',
-            minWorkers: 1,
-            maxWorkers: 5,
-            maxRetries: 3,
-        },
-        gatekeeper: {
-            provider: 'ollama',
-            model: 'llama3:8b',
-            minWorkers: 1,
-            maxWorkers: 5,
-        },
-    },
-    pearls: {
-        path: '.pearls',
-        binary: 'prl',
-        autoSync: true,
-    },
-};
-`;
-					await writeFile(configPath, configTemplate.trim());
-					console.log("✅ Created .citadel/config.ts (Ollama default)");
+					const configTemplate = JSON.stringify(
+						{
+							env: "development",
+							providers: {
+								ollama: {
+									baseURL: "http://127.0.0.1:11434/v1",
+									apiKey: "ollama",
+								},
+							},
+							agents: {
+								worker: {
+									provider: "ollama",
+									model: "llama3:8b",
+									minWorkers: 1,
+									maxWorkers: 5,
+									maxRetries: 3,
+								},
+								gatekeeper: {
+									provider: "ollama",
+									model: "llama3:8b",
+									minWorkers: 1,
+									maxWorkers: 5,
+								},
+							},
+							pearls: {
+								path: ".pearls",
+								binary: "prl",
+								autoSync: true,
+							},
+						},
+						null,
+						2,
+					);
+					await writeFile(configPath, `${configTemplate}\n`);
+					console.log("✅ Created .citadel/config.json (Ollama default)");
 				}
 
 				// 3. Scaffold AGENTS.md
@@ -216,7 +218,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 					}
 				}
 
-				const hasConfig = existsSync(join(process.cwd(), ".citadel", "config.ts"));
+				const hasConfig = existsSync(join(process.cwd(), ".citadel", "config.json"));
 				const config = await loadConfig({ allowDefault: !hasConfig });
 				const worktrees = new WorktreeManager({
 					basePort: config.worktree?.basePort,
