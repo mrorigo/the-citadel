@@ -18,6 +18,14 @@ export interface RuntimeAgentConfig {
 	acpEnv?: Record<string, string>;
 }
 
+export interface RuntimeOverride {
+	runtime?: "ai-sdk" | "acp" | "docker-sandbox";
+	acpPreset?: AcpPresetName;
+	acpCommand?: string;
+	acpArgs?: string[];
+	model?: string;
+}
+
 export class RuntimeRegistry {
 	private customRuntimes = new Map<string, WorkerRuntime>();
 
@@ -29,9 +37,13 @@ export class RuntimeRegistry {
 		role: string,
 		config: CitadelConfig,
 		pearls: PearlsClient,
+		override?: RuntimeOverride,
 	): WorkerRuntime {
 		const roleConfig = config.agents[role] as RuntimeAgentConfig | undefined;
-		const runtimeName = roleConfig?.runtime || "ai-sdk";
+		const runtimeName = override?.runtime || roleConfig?.runtime || "ai-sdk";
+		const preset = override?.acpPreset || roleConfig?.acpPreset;
+		const command = override?.acpCommand || roleConfig?.acpCommand;
+		const args = override?.acpArgs || roleConfig?.acpArgs;
 
 		const custom = this.customRuntimes.get(runtimeName);
 		if (custom) return custom;
@@ -45,17 +57,17 @@ export class RuntimeRegistry {
 		if (forceSandbox) {
 			return new DockerSandboxRuntime({
 				image: config.autonomy?.sandboxImage,
-				preset: roleConfig?.acpPreset,
-				command: roleConfig?.acpCommand,
-				args: roleConfig?.acpArgs,
+				preset,
+				command,
+				args,
 			});
 		}
 
 		if (runtimeName === "acp") {
 			return new ACPRuntime({
-				preset: roleConfig?.acpPreset,
-				command: roleConfig?.acpCommand,
-				args: roleConfig?.acpArgs,
+				preset,
+				command,
+				args,
 				env: roleConfig?.acpEnv,
 			});
 		}

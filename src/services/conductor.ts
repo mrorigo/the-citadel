@@ -10,7 +10,7 @@ import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
 import { WorkerPool } from "../core/pool";
 import { getQueue, type WorkQueue } from "../core/queue";
-import { RuntimeRegistry, type RuntimeMcpServerConfig } from "../runtimes";
+import { RuntimeRegistry, type RuntimeMcpServerConfig, type RuntimeOverride } from "../runtimes";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
 import type { WorktreeManager } from "./worktree-manager";
@@ -139,7 +139,8 @@ export class Conductor extends EventEmitter {
 								});
 							}
 
-							const runtime = this.runtimes.resolve(role, this.config, this.pearls);
+							const runtimeOverride = pearl.context?.runtime_override as RuntimeOverride | undefined;
+							const runtime = this.runtimes.resolve(role, this.config, this.pearls, runtimeOverride);
 							const savedSession = this.queue.getSession(ticket.pearl_id);
 							const mcpServers: RuntimeMcpServerConfig[] = Object.entries(
 								this.config.mcpServers || {},
@@ -162,6 +163,11 @@ export class Conductor extends EventEmitter {
 							try {
 								let prompt = `Process this task: ${pearl.title}`;
 
+								const followUp = pearl.context?.follow_up_message;
+								if (typeof followUp === "string" && followUp.trim().length > 0) {
+									prompt = `# HUMAN FOLLOW-UP FEEDBACK\n${followUp.trim()}\n\n${prompt}`;
+								}
+
 								// Injection: Retry Reminder
 								if (ticket.retry_count > 0) {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off and ensure you use 'submit_work' once finished. Check the logs and current state to avoid repeating work.`;
@@ -173,6 +179,7 @@ export class Conductor extends EventEmitter {
 									prompt,
 									workspacePath,
 									resumeSessionId: savedSession?.session_id,
+									model: runtimeOverride?.model,
 									mcpServers,
 									onUpdate: (update) => {
 										this.emitEvent("runtime:update", {

@@ -311,6 +311,36 @@ export class DaemonServer {
 				return this.json({ pearl: updated, resolution });
 			}
 
+			// POST /api/pearls/:id/followup
+			const followupMatch = path.match(/^\/api\/pearls\/([^/]+)\/followup$/);
+			if (method === "POST" && followupMatch?.[1]) {
+				const id = decodeURIComponent(followupMatch[1]);
+				const body = (await req.json()) as { message?: string; author?: string };
+				const message = body.message?.trim();
+				if (!message) {
+					return this.json({ error: "Missing required field: message" }, 400);
+				}
+				const current = await this.pearls.get(id);
+				const author = body.author || "human";
+				const existingContext = current.context || {};
+				const followUps = Array.isArray(existingContext.follow_ups)
+					? [...(existingContext.follow_ups as unknown[])]
+					: [];
+				followUps.push({ author, message, created_at: new Date().toISOString() });
+
+				const updated = await this.pearls.update(id, {
+					status: "open",
+					context: {
+						...existingContext,
+						follow_up_message: message,
+						follow_ups: followUps,
+					},
+				});
+				await this.pearls.addComment(id, `[Follow-up from ${author}] ${message}`);
+				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+				return this.json({ pearl: updated });
+			}
+
 			// POST /api/pearls/:id/reset
 			const resetMatch = path.match(/^\/api\/pearls\/([^/]+)\/reset$/);
 			if (method === "POST" && resetMatch?.[1]) {
@@ -341,6 +371,9 @@ export class DaemonServer {
 					formula: string;
 					vars?: Record<string, string>;
 					parentContextId?: string;
+					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
+					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode";
+					model?: string;
 				};
 				if (!body.formula) {
 					return this.json({ error: "Missing required field: formula" }, 400);
@@ -351,6 +384,27 @@ export class DaemonServer {
 					body.vars || {},
 					body.parentContextId,
 				);
+
+				if (body.runtime || body.acpPreset || body.model) {
+					const override = {
+						runtime: body.runtime,
+						acpPreset: body.acpPreset,
+						model: body.model,
+					};
+					const allPearls = await this.pearls.getAll();
+					const targets = allPearls.filter(
+						(p) => p.id === moleculeId || p.parent === moleculeId,
+					);
+					for (const p of targets) {
+						await this.pearls.update(p.id, {
+							context: {
+								...(p.context || {}),
+								runtime_override: override,
+							},
+						});
+					}
+				}
+
 				this.conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula: body.formula });
 				return this.json({ moleculeId }, 201);
 			}
