@@ -27,7 +27,7 @@ export const ConfigSchema = z.object({
 		z.object({
 			provider: z.enum(["openai", "anthropic", "ollama"]),
 			model: z.string(),
-			runtime: z.enum(["ai-sdk", "acp"]).default("ai-sdk").optional(),
+			runtime: z.enum(["ai-sdk", "acp", "docker-sandbox"]).default("ai-sdk").optional(),
 			acpPreset: z.enum(["claude-code", "codex", "gemini", "opencode"]).optional(),
 			acpCommand: z.string().optional(),
 			acpArgs: z.array(z.string()).optional(),
@@ -90,6 +90,18 @@ export const ConfigSchema = z.object({
 			enabled: z.boolean().default(false),
 			basePort: z.number().default(4200),
 			setupCommand: z.string().optional(),
+		})
+		.optional(),
+
+	autonomy: z
+		.object({
+			lightsOut: z.boolean().default(false),
+			autoMerge: z.boolean().default(false),
+			requireHumanApprovalOn: z
+				.array(z.string())
+				.default(["**/auth/**", "**/billing/**", "**/migrations/**"]),
+			defaultSandboxForLightsOut: z.boolean().default(true),
+			sandboxImage: z.string().default("sisyphus-prime:latest"),
 		})
 		.optional(),
 

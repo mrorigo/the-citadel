@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import type { AgentRole } from "../config/schema";
 import { getProjectContext } from "../services/project-context";
 import { getPearls, type PearlsClient } from "./pearls";
+import { BrainIndex } from "./brain";
 import { getFormulaRegistry, type FormulaRegistry } from "./formula";
 import { logger } from "./logger";
 import { MCPResourceProvider } from "./mcp-resource-provider";
@@ -164,6 +165,47 @@ export class RoleProvider implements InstructionProvider {
 			}
 		}
 		return null;
+	}
+}
+
+/**
+ * Loads scoped project memory (Concepts & Decisions) from .sisyphus/brain/
+ */
+export class BrainProvider implements InstructionProvider {
+	name = "brain";
+	priority = 25;
+
+	async getInstructions(ctx: InstructionContext): Promise<string | null> {
+		const root = ctx.workspacePath || process.cwd();
+		const brainDir = resolve(root, ".sisyphus/brain");
+		if (!existsSync(brainDir)) return null;
+
+		const brain = new BrainIndex(root);
+		try {
+			const affectedPaths: string[] = [];
+			const plan = ctx.context?.plan as { affected_files?: unknown } | undefined;
+			if (Array.isArray(plan?.affected_files)) {
+				affectedPaths.push(...plan.affected_files.map(String));
+			}
+			const pearl = ctx.context?.pearl as { title?: string; description?: string } | undefined;
+			const query = [pearl?.title, pearl?.description].filter(Boolean).join(" ");
+			const tags = (ctx.labels || []).map((l) => (l.includes(":") ? l.split(":")[1] || l : l));
+
+			const entries = brain.resolveForTicket({
+				query,
+				affectedPaths,
+				tags,
+				limit: 5,
+			});
+			if (entries.length === 0) return null;
+
+			const formatted = entries
+				.map((e) => `### [${e.kind === "decisions" ? "ADR" : "Concept"}] ${e.title}\n${e.body}`)
+				.join("\n\n");
+			return `# PROJECT BRAIN (Scoped Memory)\n${formatted}`;
+		} finally {
+			brain.close();
+		}
 	}
 }
 
@@ -337,6 +379,7 @@ export class InstructionService {
 			new GlobalProvider(),
 			new BuiltinProvider(),
 			new RoleProvider(),
+			new BrainProvider(),
 			new MCPResourceProvider(mcpService, pearls, formulaRegistry),
 			new FormulaProvider(pearls, formulaRegistry),
 			new TagProvider(),

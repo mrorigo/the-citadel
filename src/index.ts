@@ -9,11 +9,21 @@ export {
 	RuntimeRegistry,
 	ACPRuntime,
 	AISDKRuntime,
+	DockerSandboxRuntime,
+	buildDockerSandboxArgs,
 	ACP_PRESETS,
 	type WorkerRuntime,
 	type RuntimeExecutionRequest,
 	type RuntimeExecutionResult,
 } from "./runtimes";
+export { BrainIndex, type BrainEntry, type BrainKind } from "./core/brain";
+export {
+	evaluateAutonomyPolicy,
+	evaluatePermissionPolicy,
+	DEFAULT_AUTONOMY_POLICY,
+	type AutonomyPolicy,
+	type AutonomyEvaluation,
+} from "./core/autonomy";
 export { createAskDecisionTool, requestHumanDecision } from "./tools/decision";
 export { getWorkflowEngine } from "./services/workflow-engine";
 export { getFormulaRegistry, type Formula } from "./core/formula";

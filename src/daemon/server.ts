@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
+import { BrainIndex, type BrainKind } from "../core/brain";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient, getPearls } from "../core/pearls";
@@ -21,6 +22,7 @@ export interface DaemonServerOptions {
 	port?: number;
 	token?: string;
 	formulasDir?: string;
+	brainRootDir?: string;
 	staticDir?: string;
 }
 
@@ -41,6 +43,7 @@ export class DaemonServer {
 	private port: number;
 	private token?: string;
 	private formulasDir: string;
+	private brainRootDir: string;
 	private staticDir?: string;
 
 	private server: Server<WsClientData> | null = null;
@@ -62,6 +65,7 @@ export class DaemonServer {
 		this.port = options.port ?? 4141;
 		this.token = options.token;
 		this.formulasDir = options.formulasDir || resolve(process.cwd(), ".citadel", "formulas");
+		this.brainRootDir = options.brainRootDir || process.cwd();
 		this.staticDir = options.staticDir;
 	}
 
@@ -234,6 +238,26 @@ export class DaemonServer {
 					id,
 					`Decision resolved by ${resolution.resolved_by}: ${body.optionId || body.freeText || "(empty)"}`,
 				);
+
+				if (body.recordAdr) {
+					const pending = existingContext.pending_decision as
+						| { question?: string; context_refs?: string[] }
+						| undefined;
+					const brain = new BrainIndex(this.brainRootDir);
+					try {
+						brain.recordDecision({
+							title: current.title,
+							question: pending?.question || current.title,
+							chosenOption: body.optionId || body.freeText || "(custom)",
+							resolvedBy: resolution.resolved_by,
+							pearlId: id,
+							paths: pending?.context_refs || [],
+						});
+					} finally {
+						brain.close();
+					}
+				}
+
 				this.conductor.emitEvent("decision:resolved", { pearlId: id, resolution });
 				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 				return this.json({ pearl: updated, resolution });
@@ -267,6 +291,37 @@ export class DaemonServer {
 				);
 				this.conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula: body.formula });
 				return this.json({ moleculeId }, 201);
+			}
+
+			// GET /api/brain
+			if (method === "GET" && path === "/api/brain") {
+				const brain = new BrainIndex(this.brainRootDir);
+				try {
+					return this.json({ entries: brain.listEntries() });
+				} finally {
+					brain.close();
+				}
+			}
+
+			// PUT /api/brain/:kind/:slug
+			const brainMatch = path.match(/^\/api\/brain\/(concepts|decisions)\/([^/]+)$/);
+			if (method === "PUT" && brainMatch?.[1] && brainMatch[2]) {
+				const kind = brainMatch[1] as BrainKind;
+				const slug = decodeURIComponent(brainMatch[2]);
+				if (!FORMULA_NAME_REGEX.test(slug)) {
+					return this.json({ error: "Invalid brain slug" }, 400);
+				}
+				const body = (await req.json()) as { content: string };
+				if (typeof body.content !== "string") {
+					return this.json({ error: "Missing required string field: content" }, 400);
+				}
+				const brain = new BrainIndex(this.brainRootDir);
+				try {
+					brain.writeEntry(kind, slug, body.content);
+					return this.json({ kind, slug, saved: true });
+				} finally {
+					brain.close();
+				}
 			}
 
 			// GET /api/worktrees

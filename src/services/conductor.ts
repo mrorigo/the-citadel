@@ -3,6 +3,7 @@ import { EvaluatorAgent } from "../agents/evaluator";
 import { getConfig } from "../config";
 import type { CitadelConfig } from "../config/schema";
 import { AgentStepLimitReachedError } from "../core/agent";
+import { evaluatePermissionPolicy } from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
@@ -173,6 +174,8 @@ export class Conductor extends EventEmitter {
 											update,
 										});
 									},
+									onPermissionRequest: async (permReq) =>
+										evaluatePermissionPolicy(permReq, this.config.autonomy),
 								});
 
 								if (execResult.sessionId) {
