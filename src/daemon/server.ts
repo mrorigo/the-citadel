@@ -102,7 +102,25 @@ export class DaemonServer {
 		this.staticDir = options.staticDir;
 	}
 
+	private getHealthChecks() {
+		const hasBin = (bin: string) =>
+			spawnSync("which", [bin], { stdio: "ignore" }).status === 0;
+		const acpCandidates = ["claude", "codex", "gemini", "opencode"];
+		return {
+			prl: hasBin("prl"),
+			git: hasBin("git"),
+			codesmart: hasBin("codesmart"),
+			acpAgents: acpCandidates.filter((b) => hasBin(b)),
+			initialized: existsSync(join(this.brainRootDir, ".pearls")),
+		};
+	}
+
 	private async switchProjectContext(projectPath: string, projectId: string): Promise<void> {
+		// Cleanly stop previous conductor loop before switching workspaces
+		if (this.conductor.getStatus().running) {
+			await this.conductor.stop();
+		}
+
 		let bundle: ProjectContextBundle;
 		if (this.onProjectSwitch) {
 			bundle = await this.onProjectSwitch(projectPath);
@@ -256,6 +274,7 @@ export class DaemonServer {
 				return this.json({
 					status: "ok",
 					conductor: this.conductor.getStatus(),
+					checks: this.getHealthChecks(),
 					timestamp: new Date().toISOString(),
 				});
 			}
@@ -268,6 +287,38 @@ export class DaemonServer {
 			if (method === "POST" && path === "/api/conductor/stop") {
 				await this.conductor.stop();
 				return this.json({ status: "stopped", conductor: this.conductor.getStatus() });
+			}
+
+			// POST /api/pearls (Quick Task creation without requiring a formula)
+			if (method === "POST" && path === "/api/pearls") {
+				const body = (await req.json()) as {
+					title?: string;
+					description?: string;
+					priority?: 0 | 1 | 2 | 3 | 4;
+					labels?: string[];
+					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
+					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode";
+					model?: string;
+				};
+				if (!body.title?.trim()) {
+					return this.json({ error: "Missing required field: title" }, 400);
+				}
+				const context: Record<string, unknown> = {};
+				if (body.runtime || body.acpPreset || body.model) {
+					context.runtime_override = {
+						runtime: body.runtime,
+						acpPreset: body.acpPreset,
+						model: body.model,
+					};
+				}
+				const pearl = await this.pearls.create(body.title.trim(), {
+					description: body.description?.trim() || undefined,
+					priority: body.priority ?? 2,
+					labels: body.labels,
+					context: Object.keys(context).length > 0 ? context : undefined,
+				});
+				this.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl });
+				return this.json({ pearl }, 201);
 			}
 
 			// GET /api/pearls

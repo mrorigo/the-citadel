@@ -43,6 +43,23 @@ class MockPearlsClient {
 		if (!p) throw new Error(`Pearl ${id} not found`);
 		return p;
 	}
+	async create(title: string, opts: { description?: string; priority?: number; labels?: string[]; context?: Record<string, unknown> } = {}) {
+		const now = new Date().toISOString();
+		const id = `prl-new-${this.store.size + 1}`;
+		const pearl: Pearl = {
+			id,
+			title,
+			description: opts.description,
+			status: "open",
+			priority: (opts.priority ?? 2) as 0 | 1 | 2 | 3 | 4,
+			labels: opts.labels || [],
+			context: opts.context,
+			created_at: now,
+			updated_at: now,
+		};
+		this.store.set(id, pearl);
+		return pearl;
+	}
 	async update(id: string, changes: Partial<Pearl> & { remove_labels?: string[] }) {
 		const existing = await this.get(id);
 		let labels = changes.labels ? [...(existing.labels || []), ...changes.labels] : [...(existing.labels || [])];
@@ -117,12 +134,39 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 		rmSync(tempDir, { recursive: true, force: true });
 	});
 
-	test("GET /api/health returns ok and conductor status", async () => {
+	test("GET /api/health returns ok, conductor status, and preflight checks", async () => {
 		const res = await fetch(`${daemon.url}/api/health`);
 		expect(res.status).toBe(200);
-		const body = (await res.json()) as { status: string; conductor: { running: boolean } };
+		const body = (await res.json()) as {
+			status: string;
+			conductor: { running: boolean };
+			checks: { git: boolean; acpAgents: string[]; initialized: boolean };
+		};
 		expect(body.status).toBe("ok");
 		expect(body.conductor.running).toBe(false);
+		expect(typeof body.checks.git).toBe("boolean");
+		expect(Array.isArray(body.checks.acpAgents)).toBe(true);
+	});
+
+	test("POST /api/pearls creates a quick task without requiring a formula", async () => {
+		const res = await fetch(`${daemon.url}/api/pearls`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				title: "Fix pagination bug",
+				description: "Cursor resets on page 2",
+				runtime: "acp",
+				acpPreset: "claude-code",
+			}),
+		});
+		expect(res.status).toBe(201);
+		const body = (await res.json()) as { pearl: Pearl };
+		expect(body.pearl.title).toBe("Fix pagination bug");
+		expect(body.pearl.context?.runtime_override).toEqual({
+			runtime: "acp",
+			acpPreset: "claude-code",
+			model: undefined,
+		});
 	});
 
 	test("GET /api/pearls and GET /api/pearls/:id return pearl state", async () => {
