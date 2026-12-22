@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { access, mkdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,7 @@ import { Command } from "commander";
 import { startBridge } from "./bridge/index";
 import { loadConfig } from "./config";
 import { getPearls } from "./core/pearls";
+import { ProjectRegistry } from "./core/projects";
 import { getQueue } from "./core/queue";
 import { DaemonServer } from "./daemon/server";
 import { Conductor } from "./services/conductor";
@@ -210,7 +211,30 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 		.option("--no-conductor", "Start API server without auto-starting the Conductor loop")
 		.action(async (options) => {
 			try {
-				const config = await loadConfig();
+				const registry = new ProjectRegistry();
+				let activeProjectId: string | null = null;
+				const hasLocalPearls = (dir: string) => existsSync(join(dir, ".pearls"));
+
+				if (hasLocalPearls(process.cwd())) {
+					const reg = registry.register(process.cwd());
+					activeProjectId = reg.id;
+					registry.setLastActiveId(reg.id);
+				} else {
+					const lastId = registry.getLastActiveId();
+					const lastProject = lastId ? registry.get(lastId) : undefined;
+					const candidate =
+						lastProject && hasLocalPearls(lastProject.path)
+							? lastProject
+							: registry.list().find((p) => hasLocalPearls(p.path));
+					if (candidate) {
+						process.chdir(candidate.path);
+						activeProjectId = candidate.id;
+						registry.setLastActiveId(candidate.id);
+					}
+				}
+
+				const hasConfig = existsSync(join(process.cwd(), "citadel.config.ts"));
+				const config = await loadConfig({ allowDefault: !hasConfig });
 				const worktrees = new WorktreeManager({
 					basePort: config.worktree?.basePort,
 				});
@@ -226,6 +250,8 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 				const daemon = new DaemonServer({
 					conductor,
 					worktrees,
+					projectRegistry: registry,
+					activeProjectId,
 					host: options.host,
 					port: Number.parseInt(options.port, 10),
 					token,
@@ -249,7 +275,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 
 				daemon.start();
 				conductor.setSelfMcpUrl(`${daemon.url}/mcp`, token);
-				if (options.conductor !== false) {
+				if (options.conductor !== false && activeProjectId !== null) {
 					await conductor.start();
 					githubWatcher.start();
 				}

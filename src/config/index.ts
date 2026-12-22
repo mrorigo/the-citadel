@@ -18,7 +18,14 @@ dotenv.config({ quiet: true });
 
 export const CONFIG_KEY = "config_cache";
 
-export async function loadConfig(): Promise<CitadelConfig> {
+export interface LoadConfigOptions {
+	cwd?: string;
+	allowDefault?: boolean;
+}
+
+export async function loadConfig(
+	options?: LoadConfigOptions,
+): Promise<CitadelConfig> {
 	const existing = getGlobalSingleton<CitadelConfig | null>(
 		CONFIG_KEY,
 		() => null,
@@ -26,7 +33,8 @@ export async function loadConfig(): Promise<CitadelConfig> {
 	if (existing) return existing;
 
 	// Default: citadel.config.ts in CWD
-	const configPath = resolve(process.cwd(), "citadel.config.ts");
+	const baseDir = options?.cwd || process.cwd();
+	const configPath = resolve(baseDir, "citadel.config.ts");
 	let userConfig: Partial<CitadelConfig> = {};
 
 	if (existsSync(configPath)) {
@@ -38,6 +46,30 @@ export async function loadConfig(): Promise<CitadelConfig> {
 		} catch (error) {
 			console.warn("Failed to load citadel.config.ts:", error);
 		}
+	} else if (options?.allowDefault) {
+		userConfig = {
+			agents: {
+				worker: {
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					runtime: "acp",
+					acpPreset: "claude-code",
+				},
+			},
+			worker: {
+				timeout: 300,
+				maxRetries: 3,
+				costLimit: 1.0,
+				min_workers: 1,
+				max_workers: 3,
+				load_factor: 1.0,
+			},
+			pearls: {
+				path: ".pearls",
+				binary: "prl",
+				autoSync: true,
+			},
+		};
 	}
 
 	// Merge with Env Vars (Env takes precedence over file default, config file takes precedence over code default)

@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
+import { loadConfig, resetConfig } from "../config";
 import { BrainIndex, type BrainKind } from "../core/brain";
 import { FormulaRegistry, getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
@@ -32,7 +33,7 @@ export interface DaemonServerOptions {
 	workflowEngine?: WorkflowEngine;
 	worktrees?: WorktreeManager;
 	projectRegistry?: ProjectRegistry;
-	activeProjectId?: string;
+	activeProjectId?: string | null;
 	onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	host?: string;
 	port?: number;
@@ -80,15 +81,17 @@ export class DaemonServer {
 		this.projectRegistry = options.projectRegistry || new ProjectRegistry();
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
-		if (options.activeProjectId) {
+		if (options.activeProjectId !== undefined) {
 			this.activeProjectId = options.activeProjectId;
-		} else {
+		} else if (existsSync(join(this.brainRootDir, ".pearls"))) {
 			try {
 				const reg = this.projectRegistry.register(this.brainRootDir);
 				this.activeProjectId = reg.id;
 			} catch {
 				this.activeProjectId = null;
 			}
+		} else {
+			this.activeProjectId = null;
 		}
 		this.mcpHandler = new SisyphusMcpHandler({
 			conductor: this.conductor,
@@ -124,13 +127,25 @@ export class DaemonServer {
 		if (this.onProjectSwitch) {
 			bundle = await this.onProjectSwitch(projectPath);
 		} else {
+			resetConfig();
+			const projectConfig = await loadConfig({ cwd: projectPath, allowDefault: true });
 			const pearls = new PearlsClient(join(projectPath, ".pearls"));
 			const queue = new WorkQueue(join(projectPath, ".citadel", "queue.sqlite"));
 			const formulasDir = join(projectPath, ".citadel", "formulas");
 			const registry = new FormulaRegistry(formulasDir);
 			const workflowEngine = new WorkflowEngine(registry, pearls);
-			const worktrees = new WorktreeManager({ repoRoot: projectPath });
-			const conductor = new Conductor(pearls, queue, undefined, undefined, undefined, worktrees);
+			const worktrees = new WorktreeManager({
+				repoRoot: projectPath,
+				basePort: projectConfig.worktree?.basePort,
+			});
+			const conductor = new Conductor(
+				pearls,
+				queue,
+				projectConfig,
+				undefined,
+				undefined,
+				worktrees,
+			);
 			conductor.setSelfMcpUrl(`${this.url}/mcp`, this.token);
 			bundle = {
 				conductor,
@@ -160,6 +175,7 @@ export class DaemonServer {
 			workflowEngine: this.workflowEngine,
 		});
 		this.activeProjectId = projectId;
+		this.projectRegistry.setLastActiveId(projectId);
 
 		if (this.eventListener) {
 			this.conductor.on("event", this.eventListener);
@@ -280,6 +296,9 @@ export class DaemonServer {
 
 			// POST /api/conductor/start | /stop
 			if (method === "POST" && path === "/api/conductor/start") {
+				if (this.activeProjectId === null && !existsSync(join(this.brainRootDir, ".pearls"))) {
+					return this.json({ error: "Select or add a workspace before starting the engine." }, 400);
+				}
 				await this.conductor.start();
 				return this.json({ status: "started", conductor: this.conductor.getStatus() });
 			}
@@ -322,6 +341,9 @@ export class DaemonServer {
 
 			// GET /api/pearls
 			if (method === "GET" && path === "/api/pearls") {
+				if (this.activeProjectId === null && !existsSync(join(this.brainRootDir, ".pearls"))) {
+					return this.json({ pearls: [], tickets: [] });
+				}
 				const statusParam = url.searchParams.get("status");
 				let pearls;
 				if (statusParam) {

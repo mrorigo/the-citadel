@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConfigSchema } from "../../src/config/schema";
 import type { Pearl, PearlsClient } from "../../src/core/pearls";
+import { ProjectRegistry } from "../../src/core/projects";
 import { WorkQueue } from "../../src/core/queue";
 import { DaemonServer } from "../../src/daemon/server";
 import { Conductor } from "../../src/services/conductor";
@@ -120,6 +121,8 @@ describe("DaemonServer HTTP + WebSocket API", () => {
 			pearls: pearls as unknown as PearlsClient,
 			queue,
 			workflowEngine: mockWorkflowEngine,
+			projectRegistry: new ProjectRegistry(join(tempDir, "projects.json")),
+			activeProjectId: "test-project",
 			host: "127.0.0.1",
 			port: 0, // ephemeral port
 			formulasDir: join(tempDir, "formulas"),
