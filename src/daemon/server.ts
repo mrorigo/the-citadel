@@ -66,6 +66,7 @@ export class DaemonServer {
 	private formulasDir: string;
 	private brainRootDir: string;
 	private staticDir?: string;
+	private hasCustomPearls: boolean;
 
 	private server: Server<WsClientData> | null = null;
 	private clients = new Set<ServerWebSocket<WsClientData>>();
@@ -73,6 +74,7 @@ export class DaemonServer {
 
 	constructor(options: DaemonServerOptions) {
 		this.conductor = options.conductor;
+		this.hasCustomPearls = Boolean(options.pearls);
 		this.pearls = options.pearls || options.conductor.getPearlsClient() || getPearls();
 		this.queue = options.queue || options.conductor.getQueueInstance() || getQueue();
 		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
@@ -108,7 +110,7 @@ export class DaemonServer {
 	private getHealthChecks() {
 		const hasBin = (bin: string) =>
 			spawnSync("which", [bin], { stdio: "ignore" }).status === 0;
-		const acpCandidates = ["claude", "codex", "gemini", "opencode"];
+		const acpCandidates = ["claude", "codex", "gemini", "opencode", "ollama"];
 		return {
 			prl: hasBin("prl"),
 			git: hasBin("git"),
@@ -276,11 +278,53 @@ export class DaemonServer {
 				return this.json({ activeProjectId: project.id, project });
 			}
 
+			// POST /api/projects/:id/init
+			const initProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/init$/);
+			if (method === "POST" && initProjectMatch?.[1]) {
+				const id = decodeURIComponent(initProjectMatch[1]);
+				const project = this.projectRegistry.get(id);
+				if (!project) {
+					return this.json({ error: `Project not found: ${id}` }, 404);
+				}
+				const bootstrapScript = process.env.SISYPHUS_BOOTSTRAP_SCRIPT;
+				if (bootstrapScript && existsSync(bootstrapScript)) {
+					const res = spawnSync("bash", [bootstrapScript, project.path, "none"], {
+						encoding: "utf-8",
+					});
+					if (res.status !== 0) {
+						return this.json(
+							{ error: (res.stderr || res.stdout || "Bootstrap failed").trim() },
+							500,
+						);
+					}
+				} else {
+					await mkdir(join(project.path, ".citadel", "formulas"), { recursive: true });
+					const res = spawnSync("prl", ["init"], {
+						cwd: project.path,
+						encoding: "utf-8",
+					});
+					if (res.status !== 0) {
+						return this.json(
+							{ error: (res.stderr || res.stdout || "prl init failed").trim() },
+							500,
+						);
+					}
+				}
+				await this.switchProjectContext(project.path, project.id);
+				return this.json({ initialized: true, project });
+			}
+
 			// DELETE /api/projects/:id
 			const deleteProjectMatch = path.match(/^\/api\/projects\/([^/]+)$/);
 			if (method === "DELETE" && deleteProjectMatch?.[1]) {
 				const id = decodeURIComponent(deleteProjectMatch[1]);
 				const removed = this.projectRegistry.remove(id);
+				if (removed && this.activeProjectId === id) {
+					if (this.conductor.getStatus().running) {
+						await this.conductor.stop();
+					}
+					this.activeProjectId = null;
+				}
 				return this.json({ removed, id }, removed ? 200 : 404);
 			}
 
@@ -315,7 +359,7 @@ export class DaemonServer {
 					priority?: 0 | 1 | 2 | 3 | 4;
 					labels?: string[];
 					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
-					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode";
+					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
 					model?: string;
 				};
 				if (!body.title?.trim()) {
@@ -341,7 +385,7 @@ export class DaemonServer {
 
 			// GET /api/pearls
 			if (method === "GET" && path === "/api/pearls") {
-				if (this.activeProjectId === null && !existsSync(join(this.brainRootDir, ".pearls"))) {
+				if (!this.hasCustomPearls && !existsSync(join(this.brainRootDir, ".pearls"))) {
 					return this.json({ pearls: [], tickets: [] });
 				}
 				const statusParam = url.searchParams.get("status");
@@ -559,7 +603,7 @@ export class DaemonServer {
 					vars?: Record<string, string>;
 					parentContextId?: string;
 					runtime?: "ai-sdk" | "acp" | "docker-sandbox";
-					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode";
+					acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
 					model?: string;
 				};
 				if (!body.formula) {

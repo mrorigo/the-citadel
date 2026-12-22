@@ -93,12 +93,33 @@ export class ACPRuntime implements WorkerRuntime {
 		this.options = options;
 	}
 
-	private resolveCommand(): { command: string; args: string[] } {
-		if (this.options.command) {
-			return { command: this.options.command, args: this.options.args || [] };
+	private resolveCommand(model?: string): {
+		command: string;
+		args: string[];
+		modelAppliedViaCli: boolean;
+	} {
+		const base = this.options.command
+			? { command: this.options.command, args: [...(this.options.args || [])] }
+			: {
+					command: ACP_PRESETS[this.options.preset || "claude-code"].command,
+					args: [...ACP_PRESETS[this.options.preset || "claude-code"].args],
+				};
+
+		// For `ollama launch ...`, pass `-m <model>` directly to Ollama so it
+		// configures the local model for the launched integration automatically.
+		let modelAppliedViaCli = false;
+		if (
+			model &&
+			base.command === "ollama" &&
+			base.args[0] === "launch" &&
+			!base.args.includes("-m") &&
+			!base.args.includes("--model")
+		) {
+			base.args.splice(1, 0, "-m", model);
+			modelAppliedViaCli = true;
 		}
-		const preset = this.options.preset || "claude-code";
-		return ACP_PRESETS[preset];
+
+		return { ...base, modelAppliedViaCli };
 	}
 
 	async execute(
@@ -108,11 +129,14 @@ export class ACPRuntime implements WorkerRuntime {
 		let child: ReturnType<typeof spawn> | null = null;
 		let target: Stream | AgentApp;
 		let stderrBuf = "";
+		let modelAppliedViaCli = false;
 
 		if (this.options.target) {
 			target = this.options.target;
 		} else {
-			const { command, args } = this.resolveCommand();
+			const resolved = this.resolveCommand(req.model);
+			const { command, args } = resolved;
+			modelAppliedViaCli = resolved.modelAppliedViaCli;
 			logger.info(`[ACPRuntime] Spawning ACP agent: ${command} ${args.join(" ")}`, {
 				pearlId: req.pearl.id,
 				cwd: req.workspacePath,
@@ -261,6 +285,41 @@ export class ACPRuntime implements WorkerRuntime {
 					activeSessionId = sessionRes.sessionId;
 				}
 
+				if (req.model && activeSessionId && !modelAppliedViaCli) {
+					try {
+						await cx.request("session/set_config_option", {
+							sessionId: activeSessionId,
+							configId: "model",
+							value: req.model,
+						});
+					} catch {
+						try {
+							await cx.request("session/set_model", {
+								sessionId: activeSessionId,
+								modelId: req.model,
+							});
+						} catch (modelErr) {
+							logger.debug(
+								`[ACPRuntime] model override (${req.model}) not supported or failed: ${String(modelErr)}`,
+							);
+						}
+					}
+				}
+
+				if (req.effort && activeSessionId) {
+					try {
+						await cx.request("session/set_config_option", {
+							sessionId: activeSessionId,
+							configId: "effort",
+							value: req.effort,
+						});
+					} catch (effortErr) {
+						logger.debug(
+							`[ACPRuntime] effort override (${req.effort}) not supported or failed: ${String(effortErr)}`,
+						);
+					}
+				}
+
 				const onAbort = () => {
 					if (activeSessionId) {
 						void cx.notify("session/cancel", { sessionId: activeSessionId }).catch(() => {});
@@ -297,8 +356,18 @@ export class ACPRuntime implements WorkerRuntime {
 				error: stderrBuf ? `${message}\n${stderrBuf.slice(-500)}` : message,
 			};
 		} finally {
-			if (child && !child.killed) {
-				child.kill("SIGTERM");
+			if (child) {
+				try {
+					child.stdin?.end();
+					child.stdout?.destroy();
+					child.stderr?.destroy();
+				} catch {
+					// ignore stream cleanup errors
+				}
+				if (!child.killed) {
+					child.kill("SIGTERM");
+				}
+				child.unref();
 			}
 		}
 	}

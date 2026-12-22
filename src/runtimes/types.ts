@@ -1,13 +1,19 @@
 import type { AgentRole } from "../config/schema";
 import type { Pearl } from "../core/pearls";
 
-export type AcpPresetName = "claude-code" | "codex" | "gemini" | "opencode";
+export type AcpPresetName =
+	| "claude-code"
+	| "codex"
+	| "gemini"
+	| "opencode"
+	| "ollama-opencode";
 
 export const ACP_PRESETS: Record<AcpPresetName, { command: string; args: string[] }> = {
 	"claude-code": { command: "npx", args: ["-y", "@agentclientprotocol/claude-agent-acp"] },
-	codex: { command: "npx", args: ["-y", "@zed-industries/codex-acp"] },
+	codex: { command: "npx", args: ["-y", "@agentclientprotocol/codex-acp"] },
 	gemini: { command: "gemini", args: ["--acp"] },
 	opencode: { command: "opencode", args: ["acp"] },
+	"ollama-opencode": { command: "ollama", args: ["launch", "-y", "opencode", "--", "acp"] },
 };
 
 export interface RuntimeMcpServerConfig {

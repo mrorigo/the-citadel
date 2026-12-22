@@ -28,7 +28,7 @@ export const ConfigSchema = z.object({
 			provider: z.enum(["openai", "anthropic", "ollama"]),
 			model: z.string(),
 			runtime: z.enum(["ai-sdk", "acp", "docker-sandbox"]).default("ai-sdk").optional(),
-			acpPreset: z.enum(["claude-code", "codex", "gemini", "opencode"]).optional(),
+			acpPreset: z.enum(["claude-code", "codex", "gemini", "opencode", "ollama-opencode"]).optional(),
 			acpCommand: z.string().optional(),
 			acpArgs: z.array(z.string()).optional(),
 			acpEnv: z.record(z.string(), z.string()).optional(),
