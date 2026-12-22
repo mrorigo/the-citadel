@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { PROTOCOL_VERSION, agent } from "@agentclientprotocol/sdk";
 import type { Pearl } from "../../src/core/pearls";
 import { ACPRuntime, type RuntimeUpdateEvent } from "../../src/runtimes";
+import { toAcpMcpServers } from "../../src/runtimes/acp";
 
 const samplePearl: Pearl = {
 	id: "prl-acp-1",
@@ -173,5 +174,25 @@ describe("ACPRuntime (in-process ACP AgentApp)", () => {
 		});
 
 		expect(res.status).toBe("needs_human");
+	});
+
+	test("converts HTTP MCP servers to citadel mcp-stdio bridge when agent lacks http MCP capability", () => {
+		const bridged = toAcpMcpServers(
+			[
+				{
+					name: "sisyphus",
+					url: "http://127.0.0.1:4141/mcp",
+					headers: { Authorization: "Bearer secret-tok" },
+				},
+			],
+			false,
+		);
+		expect(bridged.length).toBe(1);
+		const srv = bridged[0] as { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> };
+		expect(srv.name).toBe("sisyphus");
+		expect(srv.command).toBe("bun");
+		expect(srv.args).toContain("mcp-stdio");
+		expect(srv.args).toContain("http://127.0.0.1:4141/mcp");
+		expect(srv.env).toEqual([{ name: "CITADEL_MCP_TOKEN", value: "secret-tok" }]);
 	});
 });

@@ -1,5 +1,7 @@
 import { spawn } from "node:child_process";
+import { dirname, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
 import {
 	type AgentApp,
 	PROTOCOL_VERSION,
@@ -18,6 +20,9 @@ import {
 	type WorkerRuntime,
 } from "./types";
 
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const CITADEL_CLI_PATH = resolve(THIS_DIR, "../cli.ts");
+
 export interface ACPRuntimeOptions {
 	preset?: AcpPresetName;
 	command?: string;
@@ -27,7 +32,10 @@ export interface ACPRuntimeOptions {
 	target?: Stream | AgentApp;
 }
 
-function toAcpMcpServers(servers: RuntimeMcpServerConfig[] = []) {
+export function toAcpMcpServers(
+	servers: RuntimeMcpServerConfig[] = [],
+	supportsHttp = true,
+) {
 	const mapped: Array<
 		| {
 				name: string;
@@ -52,12 +60,26 @@ function toAcpMcpServers(servers: RuntimeMcpServerConfig[] = []) {
 				env: Object.entries(s.env || {}).map(([name, value]) => ({ name, value })),
 			});
 		} else if (s.url) {
-			mapped.push({
-				type: "http",
-				name: s.name,
-				url: s.url,
-				headers: Object.entries(s.headers || {}).map(([name, value]) => ({ name, value })),
-			});
+			if (supportsHttp) {
+				mapped.push({
+					type: "http",
+					name: s.name,
+					url: s.url,
+					headers: Object.entries(s.headers || {}).map(([name, value]) => ({ name, value })),
+				});
+			} else {
+				const auth = s.headers?.Authorization || s.headers?.authorization || "";
+				const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+				const env: Array<{ name: string; value: string }> = token
+					? [{ name: "CITADEL_MCP_TOKEN", value: token }]
+					: [];
+				mapped.push({
+					name: s.name,
+					command: "bun",
+					args: [CITADEL_CLI_PATH, "mcp-stdio", "--url", s.url],
+					env,
+				});
+			}
 		}
 	}
 	return mapped;
@@ -212,7 +234,8 @@ export class ACPRuntime implements WorkerRuntime {
 					clientCapabilities: {},
 				});
 
-				const mcpServers = toAcpMcpServers(req.mcpServers);
+				const supportsHttpMcp = Boolean(initRes.agentCapabilities?.mcpCapabilities?.http);
+				const mcpServers = toAcpMcpServers(req.mcpServers, supportsHttpMcp);
 				const canLoadSession = Boolean(initRes.agentCapabilities?.loadSession);
 
 				let promptText = req.prompt;

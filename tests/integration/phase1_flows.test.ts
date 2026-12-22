@@ -128,7 +128,12 @@ describe("Phase 1 Flows: MCP ask_decision + GitHubWatcher", () => {
 		});
 		expect(listRes.status).toBe(200);
 		const listJson = (await listRes.json()) as { result: { tools: Array<{ name: string }> } };
-		expect(listJson.result.tools.map((t) => t.name)).toContain("ask_decision");
+		const toolNames = listJson.result.tools.map((t) => t.name);
+		expect(toolNames).toContain("ask_decision");
+		expect(toolNames).toContain("list_formulas");
+		expect(toolNames).toContain("instantiate_formula");
+		expect(toolNames).toContain("delegate_task");
+		expect(toolNames).toContain("report_progress");
 
 		const callRes = await fetch(`${daemon.url}/mcp`, {
 			method: "POST",

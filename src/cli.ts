@@ -263,6 +263,59 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 		});
 
 	program
+		.command("mcp-stdio")
+		.description("Bridge stdio JSON-RPC 2.0 MCP traffic to a running Citadel Daemon /mcp endpoint")
+		.requiredOption("-u, --url <url>", "HTTP MCP endpoint URL (e.g. http://127.0.0.1:4141/mcp)")
+		.option("-t, --token <token>", "Optional bearer token (or set CITADEL_MCP_TOKEN)")
+		.action(async (options) => {
+			const token = options.token || process.env.CITADEL_MCP_TOKEN;
+			const headers: Record<string, string> = { "content-type": "application/json" };
+			if (token) headers.authorization = `Bearer ${token}`;
+
+			let buffer = "";
+			process.stdin.setEncoding("utf-8");
+			process.stdin.on("data", async (chunk: string) => {
+				buffer += chunk;
+				const lines = buffer.split("\n");
+				buffer = lines.pop() || "";
+
+				for (const line of lines) {
+					const trimmed = line.trim();
+					if (!trimmed) continue;
+					try {
+						const res = await fetch(options.url, {
+							method: "POST",
+							headers,
+							body: trimmed,
+						});
+						const text = await res.text();
+						if (text.trim()) {
+							process.stdout.write(`${text.trim()}\n`);
+						}
+					} catch (err) {
+						let id: string | number | null = null;
+						try {
+							id = (JSON.parse(trimmed) as { id?: string | number | null }).id ?? null;
+						} catch {
+							// ignore
+						}
+						process.stdout.write(
+							`${JSON.stringify({
+								jsonrpc: "2.0",
+								id,
+								error: { code: -32000, message: String(err) },
+							})}\n`,
+						);
+					}
+				}
+			});
+
+			await new Promise<void>((resolveEnd) => {
+				process.stdin.on("end", () => resolveEnd());
+			});
+		});
+
+	program
 		.command("reset-queue [pearlId]")
 		.description(
 			"Reset the Work Queue (Deletes persistence file or specific pearl tickets)",

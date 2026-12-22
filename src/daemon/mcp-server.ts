@@ -1,3 +1,4 @@
+import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
 import type { Conductor } from "../services/conductor";
@@ -44,14 +45,64 @@ const MCP_TOOLS = [
 		},
 	},
 	{
-		name: "create_ticket",
-		description: "Instantiate a new Molecule (workflow) from a Citadel Formula.",
+		name: "list_formulas",
+		description: "List available Citadel workflow formulas and their required variables.",
+		inputSchema: {
+			type: "object",
+			properties: {},
+		},
+	},
+	{
+		name: "instantiate_formula",
+		description: "Compile a Citadel Formula into a Molecule (task graph of Pearls).",
 		inputSchema: {
 			type: "object",
 			required: ["formula"],
 			properties: {
 				formula: { type: "string" },
 				vars: { type: "object", additionalProperties: { type: "string" } },
+				parentContextId: { type: "string" },
+			},
+		},
+	},
+	{
+		name: "create_ticket",
+		description: "Alias for instantiate_formula: instantiate a new Molecule from a Citadel Formula.",
+		inputSchema: {
+			type: "object",
+			required: ["formula"],
+			properties: {
+				formula: { type: "string" },
+				vars: { type: "object", additionalProperties: { type: "string" } },
+				parentContextId: { type: "string" },
+			},
+		},
+	},
+	{
+		name: "delegate_task",
+		description: "Create a blocking child Pearl subtask under a parent Pearl.",
+		inputSchema: {
+			type: "object",
+			required: ["parentPearlId", "title"],
+			properties: {
+				parentPearlId: { type: "string" },
+				title: { type: "string" },
+				description: { type: "string" },
+				priority: { type: "number", minimum: 0, maximum: 4 },
+				assignee: { type: "string" },
+				labels: { type: "array", items: { type: "string" } },
+			},
+		},
+	},
+	{
+		name: "report_progress",
+		description: "Record a progress update comment on a ticket.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId", "message"],
+			properties: {
+				pearlId: { type: "string" },
+				message: { type: "string" },
 			},
 		},
 	},
@@ -207,13 +258,50 @@ export class SisyphusMcpHandler {
 				return { pearl, comments };
 			}
 
+			case "list_formulas": {
+				await workflowEngine.init();
+				const formulas = getFormulaRegistry().list().map((f) => ({
+					formula: f.formula,
+					description: f.description,
+					isolation: f.isolation || "none",
+					vars: f.vars || {},
+					steps: f.steps.map((s) => ({ id: s.id, title: s.title, needs: s.needs || [] })),
+				}));
+				return { formulas };
+			}
+
+			case "instantiate_formula":
 			case "create_ticket": {
 				const formula = String(args.formula);
 				const vars = (args.vars as Record<string, string>) || {};
+				const parentContextId = args.parentContextId ? String(args.parentContextId) : undefined;
 				await workflowEngine.init();
-				const moleculeId = await workflowEngine.instantiateFormula(formula, vars);
+				const moleculeId = await workflowEngine.instantiateFormula(formula, vars, parentContextId);
 				conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula });
 				return { moleculeId };
+			}
+
+			case "delegate_task": {
+				const parentPearlId = String(args.parentPearlId);
+				const title = String(args.title);
+				const child = await pearls.create(title, {
+					parent: parentPearlId,
+					description: args.description ? String(args.description) : undefined,
+					priority: (typeof args.priority === "number" ? args.priority : 2) as 0 | 1 | 2 | 3 | 4,
+					assignee: args.assignee ? String(args.assignee) : undefined,
+					labels: Array.isArray(args.labels) ? args.labels.map(String) : undefined,
+				});
+				await pearls.addDependency(parentPearlId, child.id);
+				conductor.emitEvent("pearl:updated", { pearlId: child.id, pearl: child });
+				return { childPearlId: child.id, pearl: child };
+			}
+
+			case "report_progress": {
+				const pearlId = String(args.pearlId);
+				const message = String(args.message);
+				await pearls.addComment(pearlId, `[Progress] ${message}`);
+				conductor.emitEvent("pearl:updated", { pearlId, progress: message });
+				return { recorded: true, pearlId };
 			}
 
 			case "ask_decision": {
