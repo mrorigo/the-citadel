@@ -10,6 +10,7 @@ import {
 	client,
 	ndJsonStream,
 } from "@agentclientprotocol/sdk";
+import { getConfig } from "../config";
 import { logger } from "../core/logger";
 import {
 	ACP_PRESETS,
@@ -349,14 +350,19 @@ export class ACPRuntime implements WorkerRuntime {
 
 				if (
 					activeSessionId &&
-					(this.options.preset === "codex" || this.options.args?.some((a) => a.includes("codex-acp"))) &&
-					this.resolveWorktreeGitCommonDir(req.workspacePath)
+					(this.options.preset === "codex" || this.options.args?.some((a) => a.includes("codex-acp")))
 				) {
+					let isReadOnlyRole = false;
+					try {
+						isReadOnlyRole = getConfig().agents?.[req.role]?.readOnly === true;
+					} catch {
+						// Config may not be loaded in isolated unit tests
+					}
 					try {
 						await cx.request("session/set_config_option", {
 							sessionId: activeSessionId,
 							configId: "mode",
-							value: "agent-full-access",
+							value: isReadOnlyRole ? "read-only" : "agent-full-access",
 						});
 					} catch {
 						// Ignore if agent does not support mode config option
