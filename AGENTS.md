@@ -11,11 +11,10 @@ While the system uses singletons for runtime convenience (via `src/core/registry
 - **Usage**:
   ```typescript
   // Runtime (uses singleton default)
-  const agent = new WorkerAgent(model); 
-  
+  const agent = new WorkerAgent("worker");
+
   // Testing (injects mock)
-  const mockPearls = { ... };
-  const agent = new WorkerAgent(model, mockPearls);
+  const agent = new WorkerAgent("worker", mockModel, mockPearls);
   ```
 
 ### 2. Pearls Client (`prl`)
@@ -25,15 +24,20 @@ While the system uses singletons for runtime convenience (via `src/core/registry
 ### 3. Pearl Output Persistence
 - **Canonical Source**: Task outputs are persisted directly to `pearl.output` (via `metadata.output`). This is the canonical source of truth for completed work.
 - **Fallback**: `queue.getOutput()` is a legacy fallback only. Always prefer `pearl.output` when reading task results.
-- **Auto-Close Epics**: When `config.gatekeeper.auto_close_epics` is `true`, the Conductor automatically closes Epic pearls once all their blocker subtasks reach `done` status.
+- **Auto-Close Epics**: When `config.agents.gatekeeper.autoCloseEpics` is `true`, the Conductor automatically closes Epic pearls once all their blocker subtasks reach `done` status.
 
 ### 4. Context Management
 - **Token Counting**: `CoreAgent` automatically tracks token usage and reports it to the Pearl via comments.
-- **History Pruning**: Configurable in `citadel.config.ts`. The agent automatically prunes history but preserves:
+- **History Pruning**: Configurable in `.citadel/config.json` (with `${ENV_VAR}` interpolation). The agent automatically prunes history while preserving:
     - System prompt
     - The most recent `tool-call` / `tool-result` pairs (to avoid hanging tool calls).
 
-### 5. Deterministic Routing
+### 5. Pluggable Worker Runtimes
+- **`ACPRuntime`** (`src/runtimes/acp.ts`): Drives external coding agents over JSON-RPC 2.0 `stdio` (`claude-code`, `codex`, `gemini`, `opencode`, `ollama-opencode`), with `session/set_config_option` model/effort overrides, `citadel mcp-stdio` fallback, and `session/request_permission` fences.
+- **`AISDKRuntime`** (`src/runtimes/ai-sdk.ts`): Built-in worktree-scoped coding agent with native FS/search tools (`src/tools/fs.ts`), `onUpdate` streaming, `AbortSignal`, and `.citadel/sessions/` resume.
+- **`DockerSandboxRuntime`** (`src/runtimes/sandbox.ts`): Ephemeral container wrapper for unattended `lightsOut` runs.
+
+### 6. Deterministic Routing
 The Conductor uses **deterministic routing** based on pearl status, eliminating the need for LLM-based routing decisions:
 - **`open` pearls** → Routed to `worker` queue
 - **`verify` pearls** → Routed to `gatekeeper` queue
@@ -63,7 +67,9 @@ afterEach(() => {
 - **Interface Completeness**: When mocking shared services (like `MCPService`), implement the **full interface**. Leaving methods like `readResource` or `callTool` as undefined will cause downstream failures in components like `InstructionService`.
 - **Config Context**: Any test path involving `PearlsClient` or `MCPResourceProvider` requires a loaded configuration. Use `setConfig` in `beforeEach` to avoid "Config not loaded" errors.
 
-### 2. Mocking AI SDK
+- **Shared Test Helpers**: Use `MockPearlsClient` from `tests/helpers/mock_pearls.ts` instead of duplicating in-memory Pearl mocks across integration tests.
+
+### 3. Mocking AI SDK
 We use a mock provider pattern for `LanguageModel`. 
 **Important**: The `specificationVersion` must be compatible with the AI SDK version installed.
 
@@ -76,17 +82,18 @@ const mockModel = {
 } as unknown as LanguageModel;
 ```
 
-### 3. E2E Testing & Global Overrides
+### 4. E2E Testing & Global Overrides
 For E2E tests (`tests/e2e/`), we run the full `Conductor` loop in-process. To bridge the gap between valid `WorkerAgents` (running in the loop) and the test assertions, we sometimes attach mocks to `globalThis`.
 
 - **Example**: `globalThis.__TEST_QUEUE__` is used to inspect queue state during E2E runs.
 
 ## 🛡️ Development Rules
 
-1. **Strict Linting (Biome)**:
-   - Run `bunx biome lint .`
-   - **NO `any`**: Do not use `any`. Define a type or use `unknown` with narrowing.
-   - **NO `biome-ignore`**: Fix the issue properly.
+1. **Quality Gates (Run before committing)**:
+   - Typecheck: `bun run tsc --noEmit`
+   - Lint: `bunx biome lint src/` (no `any` or `biome-ignore` in new code)
+   - Unit tests: `bun test tests/unit/`
+   - Structural quality: `slop-gate scan --working-tree`
 
 2. **Tool implementation**:
    - Tools must validate inputs using `zod`.

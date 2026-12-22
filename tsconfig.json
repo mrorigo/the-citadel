@@ -26,7 +26,6 @@
     "noPropertyAccessFromIndexSignature": false
   },
   "exclude": [
-    "citadel-forge",
     "tests",
     "dist"
   ],
