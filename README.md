@@ -1,113 +1,62 @@
 # The Citadel
 
-**Deterministic Agent Orchestration System** – a lightweight engine that turns chaotic agent swarms into an auditable, deterministic **Knowledge Factory**.
-
----
- 
-> [!IMPORTANT]
-> **🚀 NEW FOR 0.12: Context-Aware Reasoning & Tool Result Offloading**
-> The Citadel now automatically handles industrial-scale tool outputs by offloading large buffers to disk and providing sub-agent reasoning via the `inspect_result` tool. Prevents context bloat and scale your agents beyond the context window.
- 
----
-
-Use The Citadel for complex, multi-step objectives: **building software features**, **conducting deep research**, **synthesizing market reports**, or **managing content pipelines**. By decoupling the *process* (SOPs) from the *execution* (Agents), it ensures that even creative work follows a reliable, auditable path.
-
----
-
-## Installation
-
-```bash
-npm install the-citadel@0.12.0
-```
+**Deterministic Agent Orchestration System** — a lightweight TypeScript/Bun engine that compiles Standard Operating Procedures (SOPs) into auditable task graphs, isolated Git worktrees, and protocol-enforced agent runs.
 
 ---
 
 ## Features
 
-- **Foundry (Workflow Engine)** – Compile standard operating procedures (SOPs) into dynamic **Molecules** (task DAGs).
-- **Process Integrity** – The *state machine* guarantees `Open → In Progress → Verify → Done` transitions for every task.
-- **Dynamic Bonding** – Agents can spawn sub‑tasks in parallel to handle complex objectives (research, coding, analysis).
-- **Resilient Recovery** – Automated `on_failure` handling with conditional skips.
-- **Durable State** – All context is stored in Git‑backed SQLite **Pearls** (audit‑ready, restartable).
-- **Parallel Execution** – Configurable `max_workers` and `load_factor` for high-throughput concurrency.
-- **Provider‑agnostic** – Works with Ollama, OpenAI, Anthropic, and more.
-- **Context Aware** – Adheres to specific project rules and style guides (`AGENTS.md`) automatically. Supports [YAML Frontmatter](docs/agent/AGENTS.md.frontmatter.md) for strict `ignore`, `read_only`, and `forbidden` file constraints.
-- **Dynamic Data Piping** – Pass rich inputs (`context`) to tasks and pipe outputs between steps (`{{steps.foo.output.bar}}`).
-- **Context-Aware Reasoning** – Scale beyond the context window with **Tool Result Offloading** and sub-agent inspection (`inspect_result`).
+- **Foundry (Workflow Engine):** Compiles TOML formulas into dynamic **Molecules** (Directed Acyclic Graphs) with `needs`, `if`, `for`, `on_failure`, typed `output_schema`, and Dynamic Data Piping (`{{steps.foo.output.bar}}`).
+- **Process Integrity (FSM):** Enforces deterministic state transitions (`open → in_progress ⇄ needs_human → verify → review → done`) backed by Git-native JSONL **Pearls** (`prl`) and SQLite (`WorkQueue`).
+- **Pluggable Worker Runtimes (`WorkerRuntime`):**
+  - **ACP Runtime (`@agentclientprotocol/sdk`):** Connects external coding agents over JSON-RPC 2.0 `stdio` — native (**Gemini CLI**, **OpenCode**) and adapter-backed (**Claude Code**, **Codex**) — with `session/load` resume, `session/update` streaming, and `session/request_permission` enforcement.
+  - **AI SDK Runtime:** Native Vercel AI SDK v6 loop (`openai`, `anthropic`, `ollama`) with Tool Result Offloading (>50k chars) and `inspect_result` sub-agent reasoning.
+  - **Docker Sandbox Runtime:** Wraps ACP agents in ephemeral containers mounted strictly to `/workspace` for unattended `lightsOut` runs.
+- **Deterministic Worktree Isolation (`WorktreeManager`):** Automatically provisions one Git branch, one sibling worktree, and one unique local port per Molecule (`isolation = "worktree"`), with automatic cleanup and garbage collection.
+- **Human-in-the-Loop Decisions (`ask_decision`):** Agents pause cleanly in `needs_human` with structured multiple-choice options and recommended defaults; human answers resume the session and optionally write an Architecture Decision Record (ADR).
+- **Self-Learning Repo Brain (`BrainIndex` + `BrainProvider`):** Indexes `.sisyphus/brain/concepts/` and `.sisyphus/brain/decisions/` in SQLite FTS5 and injects only ticket-relevant memory into prompts.
+- **Autonomy Policies & GitHub Watcher:** Glob-based `requireHumanApprovalOn` guardrails (enforced live at ACP permission boundaries) plus deterministic `GitHubWatcher` PR/CI sync that closes tasks and cleans up worktrees on merge.
+- **Native Daemon API & Built-In MCP Server:** `citadel daemon` serves a Bun HTTP + WebSocket API (`/api/*`, `/ws`), optional static UI (`--static-dir`), and a Streamable HTTP Model Context Protocol (MCP) server (`POST /mcp`).
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1️⃣ Install globally
-npm install -g the-citadel@0.12.0
+# 1. Initialize a project
+citadel init
 
-# 2️⃣ Bootstrap a new project
-citadel init   # creates .citadel/ + config + sample formula
+# 2. Start the HTTP + WebSocket + MCP daemon
+citadel daemon --port 4141
 
-# 3️⃣ Run a workload
-# Option A: Simple Task
-citadel create "Hello world"
-
-# Option B: Run a Formula
-citadel create "My Release" --formula feature_release --vars name="Dark Mode"
-
-citadel start
+# 3. Create a Molecule from a formula
+citadel create "Add JWT Auth" --formula worktree_epic --vars epic_name=jwt-auth
 ```
 
-⚙️ The **Conductor** will orchestrate agents automatically. Log output is written to `log.txt` courtesy of the shared `CitadelLogger`.
-
----
-
-## Documentation
-
-For detailed usage instructions, including advanced configuration, formula creation, and troubleshooting, please refer to the **[User Guide](wiki/USER-GUIDE.md)**.
-
----
-
-
-## Bridge TUI
-
-The **Bridge** is the lightweight terminal dashboard built with **Ink** that shows the orchestration in real time.
-
-```bash
-# Launch the Bridge (Conductor + UI)
-citadel bridge   # or
-bun run script:bridge
-```
-
-The dashboard remains open until you hit **Ctrl+C**.
+For terminal-only monitoring, run `citadel bridge` (Ink terminal dashboard) or `citadel start` (headless Conductor).
 
 ---
 
 ## Project Structure
 
-```
-├─ src/                      # Source code
-│   ├─ bridge/               # Terminal UI (Ink)
-│   │  ├─ index.tsx          # Entry point
-│   │  └─ components/         # Dashboard panes
-│   ├─ core/                 # Core engine (queue, logger, pearls)
-│   ├─ config/               # Config handling
-│   ├─ services/              # Conductor & agent services
-│   └─ types/                # Shared TS types
-├─ docs/                     # Documentation (this file included)
-├─ tests/                     # Unit tests
-└─ README.md                  # This file
+```text
+├─ src/
+│  ├─ agents/          # WorkerAgent & EvaluatorAgent (Gatekeeper)
+│  ├─ bridge/          # Ink terminal dashboard
+│  ├─ config/          # Zod config schema (agents, worktree, autonomy, mcpServers)
+│  ├─ core/            # Agent loop, BrainIndex (FTS5), Autonomy, Formula, Pearls, WorkQueue
+│  ├─ daemon/          # Bun HTTP/WS DaemonServer & SisyphusMcpHandler (/mcp)
+│  ├─ runtimes/        # WorkerRuntime, AISDKRuntime, ACPRuntime, DockerSandboxRuntime
+│  ├─ services/        # Evented Conductor, WorktreeManager, GitHubWatcher, WorkflowEngine, MCP
+│  └─ tools/           # worker, evaluator, decision (ask_decision), inspection, shell
+├─ citadel-forge/      # Standalone React Flow formula editor prototype
+├─ tests/              # Unit, integration, and end-to-end test suites
+└─ wiki/               # User guide and formula reference
 ```
 
 ---
 
-## Extending & Customising
-
-- **New panels** – Add a component under `src/bridge/components` and import it into `Dashboard.tsx`.
-- **Event‑driven UI** – Replace polling in `AgentMatrix` / `MoleculeTree` with Conductor events.
-- **Custom loggers** – Hook into the global `CitadelLogger` to emit richer data.
-
----
-
-## Build / Test / Lint
+## Build, Test, and Lint
 
 ```bash
 # TypeScript type-check
@@ -116,17 +65,22 @@ bun run tsc --noEmit
 # Lint
 bunx biome lint .
 
-# Tests
-bun test tests/
+# Unit tests
+bun test tests/unit/
+
+# Integration tests (Daemon, ACP, MCP, Autonomy)
+bun test tests/integration/daemon_api.test.ts tests/integration/acp_runtime.test.ts tests/integration/phase1_flows.test.ts tests/integration/autonomy_policy.test.ts
 ```
 
 ---
 
-## Contribution
+## Documentation
 
-1. `prl ready` → Find a work item.
-2. `prl update <id> --status in_progress` → Claim it.
-3. execute & verify → Pass all checks.
-4. `prl close <id>` → Ship it.
+- **[User Guide](wiki/USER-GUIDE.md)**
+- **[Formula Reference](wiki/FORMULA-REFERENCE.md)**
 
-Love to see you play around!
+---
+
+## License
+
+MIT
