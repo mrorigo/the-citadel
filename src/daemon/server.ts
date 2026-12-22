@@ -24,9 +24,15 @@ import {
 	handleSystemRoutes as dispatchSystemRoutes,
 } from "./routes/projects";
 import {
+	extractBearerOrQueryToken,
+	handleRunnerBundleRoutes as dispatchRunnerBundleRoutes,
+	handleRunnerRoutes as dispatchRunnerRoutes,
+} from "./routes/runners";
+import {
 	handleBrainAndFormulaRoutes as dispatchBrainAndFormulaRoutes,
 	handleWorkflowRoutes as dispatchWorkflowRoutes,
 } from "./routes/workflows";
+import { RunnerHub, type RunnerTokenRecord } from "./runner-hub";
 
 export interface ProjectContextBundle {
 	conductor: Conductor;
@@ -45,6 +51,7 @@ export interface DaemonServerOptions {
 	workflowEngine?: WorkflowEngine;
 	worktrees?: WorktreeManager;
 	projectRegistry?: ProjectRegistry;
+	runnerHub?: RunnerHub;
 	activeProjectId?: string | null;
 	onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	host?: string;
@@ -56,7 +63,9 @@ export interface DaemonServerOptions {
 }
 
 interface WsClientData {
+	kind: "client" | "runner";
 	subscribedPearlId?: string;
+	runnerToken?: RunnerTokenRecord;
 }
 
 const FORMULA_NAME_REGEX = /^[a-zA-Z0-9_-]+$/;
@@ -69,6 +78,7 @@ export class DaemonServer {
 	private goalRunner: GoalRunner;
 	private worktrees?: WorktreeManager;
 	private projectRegistry: ProjectRegistry;
+	private runnerHub: RunnerHub;
 	private activeProjectId: string | null;
 	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	private mcpHandler: CitadelMcpHandler;
@@ -94,6 +104,13 @@ export class DaemonServer {
 		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
 		this.worktrees = options.worktrees;
 		this.projectRegistry = options.projectRegistry || new ProjectRegistry();
+		this.runnerHub =
+			options.runnerHub ||
+			new RunnerHub({
+				onEvent: (event) => {
+					this.broadcastRaw(event);
+				},
+			});
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
 		if (options.activeProjectId !== undefined) {
@@ -217,12 +234,22 @@ export class DaemonServer {
 		return this.server?.port ?? this.port;
 	}
 
+	public getRunnerHub(): RunnerHub {
+		return this.runnerHub;
+	}
+
 	private isAuthorized(req: Request, url: URL): boolean {
 		if (!this.token) return true;
 		const authHeader = req.headers.get("authorization");
 		if (authHeader === `Bearer ${this.token}`) return true;
 		if (url.searchParams.get("token") === this.token) return true;
 		return false;
+	}
+
+	private isAuthorizedOrRunner(req: Request, url: URL): boolean {
+		if (this.isAuthorized(req, url)) return true;
+		const runnerToken = extractBearerOrQueryToken(req, url);
+		return Boolean(this.runnerHub.verifyToken(runnerToken));
 	}
 
 	private json(data: unknown, status = 200): Response {
@@ -235,6 +262,17 @@ export class DaemonServer {
 				"access-control-allow-headers": "content-type, authorization",
 			},
 		});
+	}
+
+	private broadcastRaw(event: unknown): void {
+		const payload = JSON.stringify(event);
+		for (const ws of this.clients) {
+			try {
+				ws.send(payload);
+			} catch (err) {
+				logger.debug("[DaemonServer] Failed to send WS frame", { error: String(err) });
+			}
+		}
 	}
 
 	private broadcast(event: ConductorEvent): void {
@@ -263,15 +301,41 @@ export class DaemonServer {
 			});
 		}
 
+		const path = url.pathname;
+		const method = req.method;
+
+		// Runner job bundle transfer authenticates with a runner token
+		if (path.startsWith("/api/runners/jobs/")) {
+			const bundleResponse = await dispatchRunnerBundleRoutes(
+				{
+					runnerHub: this.runnerHub,
+					getDaemonUrl: () => this.url,
+					json: (data, status) => this.json(data, status),
+				},
+				req,
+				url,
+				path,
+				method,
+			);
+			if (bundleResponse) return bundleResponse;
+		}
+
 		if (!this.isAuthorized(req, url)) {
 			return this.json({ error: "Unauthorized" }, 401);
 		}
 
-		const path = url.pathname;
-		const method = req.method;
-
 		try {
 			const response =
+				(await dispatchRunnerRoutes(
+					{
+						runnerHub: this.runnerHub,
+						getDaemonUrl: () => this.url,
+						json: (data, status) => this.json(data, status),
+					},
+					req,
+					path,
+					method,
+				)) ??
 				(await this.handleProjectRoutes(req, path, method)) ??
 				(await this.handleSystemRoutes(req, url, path, method)) ??
 				(await this.handlePearlRoutes(req, url, path, method)) ??
@@ -404,6 +468,7 @@ export class DaemonServer {
 			this.broadcast(event);
 		};
 		this.conductor.on("event", this.eventListener);
+		this.runnerHub.startHeartbeatSweep();
 
 		this.server = Bun.serve<WsClientData>({
 			hostname: this.host,
@@ -416,7 +481,19 @@ export class DaemonServer {
 						return new Response("Unauthorized", { status: 401 });
 					}
 					const subscribedPearlId = url.searchParams.get("pearlId") || undefined;
-					if (server.upgrade(req, { data: { subscribedPearlId } })) {
+					if (server.upgrade(req, { data: { kind: "client", subscribedPearlId } })) {
+						return undefined;
+					}
+					return new Response("WebSocket upgrade failed", { status: 400 });
+				}
+
+				if (url.pathname === "/ws/runner") {
+					const rawToken = extractBearerOrQueryToken(req, url);
+					const runnerToken = this.runnerHub.verifyToken(rawToken);
+					if (!runnerToken) {
+						return new Response("Unauthorized runner token", { status: 401 });
+					}
+					if (server.upgrade(req, { data: { kind: "runner", runnerToken } })) {
 						return undefined;
 					}
 					return new Response("WebSocket upgrade failed", { status: 400 });
@@ -434,7 +511,7 @@ export class DaemonServer {
 							},
 						});
 					}
-					if (!this.isAuthorized(req, url)) {
+					if (!this.isAuthorizedOrRunner(req, url)) {
 						return this.json({ error: "Unauthorized" }, 401);
 					}
 					if (req.method === "GET") {
@@ -496,6 +573,10 @@ export class DaemonServer {
 			},
 			websocket: {
 				open: (ws) => {
+					if (ws.data?.kind === "runner" && ws.data.runnerToken) {
+						this.runnerHub.handleSocketOpen(ws, ws.data.runnerToken);
+						return;
+					}
 					this.clients.add(ws);
 					ws.send(
 						JSON.stringify({
@@ -506,13 +587,22 @@ export class DaemonServer {
 					);
 				},
 				close: (ws) => {
+					if (ws.data?.kind === "runner") {
+						this.runnerHub.handleSocketClose(ws);
+						return;
+					}
 					this.clients.delete(ws);
 				},
 				message: (ws, message) => {
+					if (ws.data?.kind === "runner") {
+						this.runnerHub.handleSocketMessage(ws, String(message));
+						return;
+					}
 					try {
 						const parsed = JSON.parse(String(message)) as { subscribePearlId?: string | null };
 						if ("subscribePearlId" in parsed) {
 							ws.data = {
+								kind: "client",
 								subscribedPearlId: parsed.subscribePearlId || undefined,
 							};
 						}
@@ -528,6 +618,7 @@ export class DaemonServer {
 	}
 
 	public stop(): void {
+		this.runnerHub.stop();
 		if (this.eventListener) {
 			this.conductor.off("event", this.eventListener);
 			this.eventListener = null;
