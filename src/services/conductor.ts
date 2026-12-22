@@ -341,9 +341,7 @@ export class Conductor extends EventEmitter {
 								pearlId: ticket.pearl_id,
 								role: gkRole,
 							});
-							const agent = new EvaluatorAgent(undefined, this.pearls, gkRole);
 							const pearl = await this.pearls.get(ticket.pearl_id);
-
 							const submittedWork = pearl.output || this.queue.getOutput(ticket.pearl_id);
 
 							if (!submittedWork) {
@@ -365,48 +363,81 @@ export class Conductor extends EventEmitter {
 							try {
 								const verifyPrompt = [
 									`# Verify submitted work: ${pearl.title}`,
+									pearl.description ? `\n## Task Description\n${pearl.description}` : "",
 									pearl.acceptance_test ? `\n## Acceptance Test\nYou MUST evaluate against this criterion:\n${pearl.acceptance_test}` : "",
 									pearl.labels?.some((l) => l.startsWith("step:"))
 										? `\n## Step Context\nThis is a "${pearl.labels.find((l) => l.startsWith("step:"))}" type task.`
 										: "",
-								].join("\n");
+									submittedWork
+										? `\n## Submitted Work\n${typeof submittedWork === "string" ? submittedWork : JSON.stringify(submittedWork, null, 2)}`
+										: "",
+								].filter(Boolean).join("\n");
 
-								await agent.run(verifyPrompt, {
-									pearlId: ticket.pearl_id,
-									pearl,
-									submitted_work: submittedWork,
-								});
+								if (gkCfg?.runtime === "acp" || gkCfg?.runtime === "docker-sandbox") {
+									const runtime = this.runtimes.resolve(gkRole, this.config, this.pearls);
+									const moleculeId = pearl.parent || pearl.id;
+									const wt = this.worktrees?.get(moleculeId);
+									const workspacePath = wt && wt.status === "active" ? wt.path : process.cwd();
+									const mcpServers: RuntimeMcpServerConfig[] = [];
+									if (this.selfMcpServer) mcpServers.push(this.selfMcpServer);
+
+									const acpVerifyPrompt = `${verifyPrompt}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+
+									await runtime.execute({
+										pearl,
+										role: gkRole,
+										prompt: acpVerifyPrompt,
+										workspacePath,
+										model: gkCfg.model,
+										effort: gkCfg.effort,
+										mcpServers,
+										onUpdate: (update) => {
+											this.emitEvent("runtime:update", {
+												pearlId: ticket.pearl_id,
+												role: gkRole,
+												...update,
+											});
+										},
+									});
+								} else {
+									const agent = new EvaluatorAgent(undefined, this.pearls, gkRole);
+									await agent.run(verifyPrompt, {
+										pearlId: ticket.pearl_id,
+										pearl,
+										submitted_work: submittedWork,
+									});
+								}
 
 								// Check if the pearl was actually transitioned by the agent
 								const finalPearl = await this.pearls.get(ticket.pearl_id);
 
 								if (finalPearl.status === "verify") {
-									// Agent exited without calling approve_work or reject_work
 									logger.warn(
 										`[${gkRole}] Agent exited without decision for ${ticket.pearl_id}`,
 										{ pearlId: ticket.pearl_id },
 									);
 									await this.pearls.update(ticket.pearl_id, {
 										status: "verify",
-										labels: [...(finalPearl.labels || []), "evaluator-incomplete"],
+										labels: Array.from(new Set([...(finalPearl.labels || []), "evaluator-incomplete"])),
 									});
-									// Note: We keep it in 'verify' so it can be re-evaluated
-								} else {
-									this.emitEvent("pearl:updated", {
-										pearlId: ticket.pearl_id,
-										pearl: finalPearl,
-									});
+									throw new Error(`Gatekeeper exited without calling approve_work or reject_work for ${ticket.pearl_id}`);
 								}
+
+								this.emitEvent("pearl:updated", {
+									pearlId: ticket.pearl_id,
+									pearl: finalPearl,
+								});
 							} catch (error) {
-								// Agent crashed - keep in verify for retry
 								logger.error(
 									`[${gkRole}] Agent failed for ${ticket.pearl_id}`,
 									error,
 								);
 								await this.pearls.update(ticket.pearl_id, {
 									status: "verify",
-									labels: [...(pearl.labels || []), "evaluator-error"],
+									labels: Array.from(new Set([...(pearl.labels || []), "evaluator-error"])),
 								});
+								// Rethrow so Hook marks the ticket failed with retry backoff instead of spinning every 5s
+								throw error;
 							}
 						},
 						this.queue,

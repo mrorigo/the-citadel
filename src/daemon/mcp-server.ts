@@ -172,6 +172,31 @@ const MCP_TOOLS = [
 		},
 	},
 	{
+		name: "approve_work",
+		description: "Approve verified work for a ticket, transitioning it to done.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId"],
+			properties: {
+				pearlId: { type: "string" },
+				acceptance_test: { type: "string" },
+				note: { type: "string" },
+			},
+		},
+	},
+	{
+		name: "reject_work",
+		description: "Reject submitted work in verify, returning the ticket to open with feedback.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId", "feedback"],
+			properties: {
+				pearlId: { type: "string" },
+				feedback: { type: "string" },
+			},
+		},
+	},
+	{
 		name: "create_goal",
 		description: "Create a Goal Run grouping multiple tickets with optional dependsOn links.",
 		inputSchema: {
@@ -352,9 +377,10 @@ export class CitadelMcpHandler {
 				return { status: "failed", pearl: updated };
 			}
 
-			case "approve_ticket": {
+			case "approve_ticket":
+			case "approve_work": {
 				const pearlId = String(args.pearlId);
-				const note = String(args.note || "Approved via MCP");
+				const note = String(args.acceptance_test || args.note || "Approved via MCP");
 				const updated = await pearls.update(pearlId, {
 					status: "done",
 					acceptance_test: note,
@@ -362,6 +388,15 @@ export class CitadelMcpHandler {
 				await pearls.addComment(pearlId, `Approved: ${note}`);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
 				return { status: "done", pearl: updated };
+			}
+
+			case "reject_work": {
+				const pearlId = String(args.pearlId);
+				const feedback = String(args.feedback || "Rejected via MCP");
+				const updated = await pearls.update(pearlId, { status: "open" });
+				await pearls.addComment(pearlId, `Rejected by Gatekeeper: ${feedback}`);
+				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+				return { status: "open", pearl: updated };
 			}
 
 			case "create_goal": {
