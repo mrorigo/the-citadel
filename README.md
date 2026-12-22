@@ -49,7 +49,6 @@ For terminal-only monitoring, run `citadel bridge` (Ink terminal dashboard) or `
 │  ├─ runtimes/        # WorkerRuntime, AISDKRuntime, ACPRuntime, DockerSandboxRuntime
 │  ├─ services/        # Evented Conductor, WorktreeManager, GitHubWatcher, WorkflowEngine, MCP
 │  └─ tools/           # worker, evaluator, decision (ask_decision), inspection, shell
-├─ citadel-forge/      # Standalone React Flow formula editor prototype
 ├─ tests/              # Unit, integration, and end-to-end test suites
 └─ wiki/               # User guide and formula reference
 ```
