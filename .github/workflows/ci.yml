@@ -21,3 +21,9 @@ jobs:
         run: bunx biome lint src/
       - name: Unit tests
         run: bun test tests/unit/
+      - name: Install Slop Gate
+        uses: cargo-bins/cargo-binstall@main
+      - name: Slop Gate scan
+        run: |
+          cargo binstall -y slop-gate
+          slop-gate scan --ref HEAD --format human
