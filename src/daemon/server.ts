@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { loadConfig, resetConfig } from "../config";
+import { ConfigSchema } from "../config/schema";
 import { BrainIndex, type BrainKind } from "../core/brain";
 import { FormulaRegistry, getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
@@ -396,6 +397,39 @@ export class DaemonServer {
 					this.activeProjectId = null;
 				}
 				return this.json({ removed, id }, removed ? 200 : 404);
+			}
+
+			// GET /api/config (raw .citadel/config.json preserving ${ENV_VAR} placeholders)
+			if (method === "GET" && path === "/api/config") {
+				const configPath = join(this.brainRootDir, ".citadel", "config.json");
+				if (!existsSync(configPath)) {
+					return this.json({ exists: false, path: configPath, config: null });
+				}
+				const raw = await readFile(configPath, "utf-8");
+				return this.json({ exists: true, path: configPath, config: JSON.parse(raw) });
+			}
+
+			// PUT /api/config (validates against ConfigSchema, writes .citadel/config.json, reloads)
+			if (method === "PUT" && path === "/api/config") {
+				const body = (await req.json()) as { config?: Record<string, unknown> };
+				if (!body.config || typeof body.config !== "object") {
+					return this.json({ error: "Missing required object field: config" }, 400);
+				}
+				const parsed = ConfigSchema.safeParse(body.config);
+				if (!parsed.success) {
+					return this.json(
+						{ error: "Invalid configuration", details: parsed.error.flatten() },
+						400,
+					);
+				}
+				const configPath = join(this.brainRootDir, ".citadel", "config.json");
+				await mkdir(join(this.brainRootDir, ".citadel"), { recursive: true });
+				await writeFile(configPath, `${JSON.stringify(body.config, null, 2)}\n`, "utf-8");
+				resetConfig();
+				if (this.activeProjectId) {
+					await this.switchProjectContext(this.brainRootDir, this.activeProjectId);
+				}
+				return this.json({ saved: true, path: configPath });
 			}
 
 			// GET /api/models?preset=<acpPreset>
