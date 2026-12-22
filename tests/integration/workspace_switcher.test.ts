@@ -25,7 +25,7 @@ function makeMockPearls(initialId: string, title: string): PearlsClient {
 	} as unknown as PearlsClient;
 }
 
-describe("M5: Multi-Project Workspace Switcher", () => {
+describe("Multi-Project Workspace Switcher", () => {
 	let tempDir: string;
 	let repoA: string;
 	let repoB: string;
@@ -49,8 +49,8 @@ describe("M5: Multi-Project Workspace Switcher", () => {
 		tempDir = mkdtempSync(join(tmpdir(), "citadel-m5-test-"));
 		repoA = join(tempDir, "repo-alpha");
 		repoB = join(tempDir, "repo-beta");
-		mkdirSync(repoA, { recursive: true });
-		mkdirSync(repoB, { recursive: true });
+		mkdirSync(join(repoA, ".pearls"), { recursive: true });
+		mkdirSync(join(repoB, ".pearls"), { recursive: true });
 
 		registry = new ProjectRegistry(join(tempDir, "projects.json"));
 		queueA = new WorkQueue(join(tempDir, "qA.sqlite"));

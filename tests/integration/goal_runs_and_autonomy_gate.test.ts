@@ -71,7 +71,7 @@ class MockGoalPearls {
 	}
 }
 
-describe("M3: Post-Verify Autonomy Gate & Goal Runs", () => {
+describe("Post-Verify Autonomy Gate & Goal Runs", () => {
 	let tempDir: string;
 	let queue: WorkQueue;
 	let pearls: MockGoalPearls;

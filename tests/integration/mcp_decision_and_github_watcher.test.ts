@@ -12,7 +12,7 @@ import type { WorkflowEngine } from "../../src/services/workflow-engine";
 import type { WorktreeManager } from "../../src/services/worktree-manager";
 import { MockPearlsClient } from "../helpers/mock_pearls";
 
-describe("Phase 1 Flows: MCP ask_decision + GitHubWatcher", () => {
+describe("MCP ask_decision & GitHubWatcher", () => {
 	let tempDir: string;
 	let queue: WorkQueue;
 	let pearls: MockPearlsClient;

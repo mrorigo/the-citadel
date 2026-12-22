@@ -11,7 +11,7 @@ import { Conductor } from "../../src/services/conductor";
 import type { WorkflowEngine } from "../../src/services/workflow-engine";
 import { MockPearlsClient } from "../helpers/mock_pearls";
 
-describe("M4: Per-Ticket Runtime Overrides & Follow-Up Resume", () => {
+describe("Per-Ticket Runtime Overrides & Follow-Up Resume", () => {
 	let tempDir: string;
 	let queue: WorkQueue;
 	let pearls: MockPearlsClient;

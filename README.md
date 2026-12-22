@@ -68,7 +68,7 @@ bunx biome lint .
 bun test tests/unit/
 
 # Integration tests (Daemon, ACP, MCP, Autonomy)
-bun test tests/integration/daemon_api.test.ts tests/integration/acp_runtime.test.ts tests/integration/phase1_flows.test.ts tests/integration/autonomy_policy.test.ts
+bun test tests/integration/daemon_api.test.ts tests/integration/acp_runtime.test.ts tests/integration/mcp_decision_and_github_watcher.test.ts tests/integration/autonomy_policy.test.ts
 ```
 
 ---
