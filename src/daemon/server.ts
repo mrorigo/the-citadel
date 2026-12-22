@@ -434,6 +434,15 @@ export class DaemonServer {
 								method: string;
 								params?: Record<string, unknown>;
 							};
+							// Per MCP Streamable HTTP spec (2025-03-26), JSON-RPC notifications
+							// (no id, or notifications/*) MUST receive 202 Accepted with an empty body.
+							if (body.id === undefined || body.method?.startsWith("notifications/")) {
+								await this.mcpHandler.handle(body).catch(() => {});
+								return new Response(null, {
+									status: 202,
+									headers: { "access-control-allow-origin": "*" },
+								});
+							}
 							const response = await this.mcpHandler.handle(body);
 							return this.json(response);
 						} catch (err) {
