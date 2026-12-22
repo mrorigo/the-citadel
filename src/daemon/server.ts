@@ -9,6 +9,7 @@ import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient, getPearls } from "../core/pearls";
 import { type WorkQueue, getQueue } from "../core/queue";
 import { type Conductor, type ConductorEvent } from "../services/conductor";
+import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import { type WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import type { WorktreeManager } from "../services/worktree-manager";
 import { SisyphusMcpHandler } from "./mcp-server";
@@ -38,6 +39,7 @@ export class DaemonServer {
 	private pearls: PearlsClient;
 	private queue: WorkQueue;
 	private workflowEngine: WorkflowEngine;
+	private goalRunner: GoalRunner;
 	private worktrees?: WorktreeManager;
 	private mcpHandler: SisyphusMcpHandler;
 	private host: string;
@@ -56,6 +58,7 @@ export class DaemonServer {
 		this.pearls = options.pearls || options.conductor.getPearlsClient() || getPearls();
 		this.queue = options.queue || options.conductor.getQueueInstance() || getQueue();
 		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
+		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
 		this.worktrees = options.worktrees;
 		this.mcpHandler = new SisyphusMcpHandler({
 			conductor: this.conductor,
@@ -316,6 +319,20 @@ export class DaemonServer {
 				const updated = await this.pearls.update(id, { status: "open" });
 				this.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 				return this.json({ pearl: updated, reset: true });
+			}
+
+			// GET /api/goals
+			if (method === "GET" && path === "/api/goals") {
+				const goals = await this.goalRunner.listGoals();
+				return this.json({ goals });
+			}
+
+			// POST /api/goals
+			if (method === "POST" && path === "/api/goals") {
+				const body = (await req.json()) as CreateGoalRequest;
+				const created = await this.goalRunner.createGoal(body);
+				this.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
+				return this.json(created, 201);
 			}
 
 			// POST /api/molecules

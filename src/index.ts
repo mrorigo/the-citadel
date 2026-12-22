@@ -6,6 +6,12 @@ export { SisyphusMcpHandler } from "./daemon/mcp-server";
 export { WorktreeManager, type WorktreeRecord } from "./services/worktree-manager";
 export { GitHubWatcher, type PrStatusSnapshot } from "./services/github-watcher";
 export {
+	GoalRunner,
+	type CreateGoalRequest,
+	type GoalTicketSpec,
+	type GoalSummary,
+} from "./services/goal-runner";
+export {
 	RuntimeRegistry,
 	ACPRuntime,
 	AISDKRuntime,

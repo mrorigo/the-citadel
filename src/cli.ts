@@ -235,6 +235,7 @@ description = "Create a file named hello_{{name}}.txt with a greeting."
 					pearls: conductor.getPearlsClient(),
 					conductor,
 					worktrees,
+					autonomy: config.autonomy,
 				});
 
 				process.on("SIGINT", async () => {

@@ -1,6 +1,7 @@
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
 import type { Conductor } from "../services/conductor";
+import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
 import { AskDecisionInputSchema, requestHumanDecision } from "../tools/decision";
 
@@ -104,6 +105,33 @@ const MCP_TOOLS = [
 			properties: {
 				pearlId: { type: "string" },
 				note: { type: "string" },
+			},
+		},
+	},
+	{
+		name: "create_goal",
+		description: "Create a Goal Run grouping multiple tickets with optional dependsOn links.",
+		inputSchema: {
+			type: "object",
+			required: ["title", "tickets"],
+			properties: {
+				title: { type: "string" },
+				description: { type: "string" },
+				tickets: {
+					type: "array",
+					minItems: 1,
+					items: {
+						type: "object",
+						required: ["key"],
+						properties: {
+							key: { type: "string" },
+							title: { type: "string" },
+							formula: { type: "string" },
+							vars: { type: "object", additionalProperties: { type: "string" } },
+							dependsOn: { type: "array", items: { type: "string" } },
+						},
+					},
+				},
 			},
 		},
 	},
@@ -219,6 +247,13 @@ export class SisyphusMcpHandler {
 				await pearls.addComment(pearlId, `Approved: ${note}`);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
 				return { status: "done", pearl: updated };
+			}
+
+			case "create_goal": {
+				const runner = new GoalRunner(pearls, workflowEngine);
+				const created = await runner.createGoal(args as unknown as CreateGoalRequest);
+				conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
+				return created;
 			}
 
 			default:
