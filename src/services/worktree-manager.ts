@@ -202,6 +202,53 @@ export class WorktreeManager {
 		return true;
 	}
 
+	public isMergedAndClean(record: WorktreeRecord): boolean {
+		if (!existsSync(record.path)) return true;
+
+		// Check for uncommitted changes (ignoring .env.worktree)
+		const statusRes = spawnSync("git", ["status", "--porcelain"], {
+			cwd: record.path,
+			encoding: "utf-8",
+		});
+		if (statusRes.status !== 0) return false;
+		const dirtyLines = (statusRes.stdout || "")
+			.split("\n")
+			.map((l) => l.trim())
+			.filter((l) => l && !l.endsWith(".env.worktree"));
+		if (dirtyLines.length > 0) return false;
+
+		// Check if branch is already an ancestor of repoRoot HEAD
+		const mergeRes = spawnSync("git", ["merge-base", "--is-ancestor", record.branch, "HEAD"], {
+			cwd: this.repoRoot,
+		});
+		return mergeRes.status === 0;
+	}
+
+	public cleanupIfMerged(moleculeId: string): boolean {
+		const record = this.get(moleculeId);
+		if (!record || record.status !== "active") return false;
+		if (!this.isMergedAndClean(record)) return false;
+		return this.cleanup(moleculeId);
+	}
+
+	public pruneMerged(options: { dryRun?: boolean } = {}): { pruned: string[]; skipped: string[] } {
+		const active = this.list("active");
+		const pruned: string[] = [];
+		const skipped: string[] = [];
+
+		for (const rec of active) {
+			if (this.isMergedAndClean(rec)) {
+				pruned.push(rec.molecule_id);
+				if (!options.dryRun) {
+					this.cleanup(rec.molecule_id);
+				}
+			} else {
+				skipped.push(rec.molecule_id);
+			}
+		}
+		return { pruned, skipped };
+	}
+
 	public gc(options: { dryRun?: boolean } = {}): { pruned: string[] } {
 		const active = this.list("active");
 		const pruned: string[] = [];

@@ -121,6 +121,27 @@ export async function handleBrainAndFormulaRoutes(
 		return ctx.json({ worktrees: ctx.worktrees ? ctx.worktrees.list() : [] });
 	}
 
+	if (method === "POST" && path === "/api/worktrees/prune") {
+		if (!ctx.worktrees) {
+			return ctx.json({ pruned: [], skipped: [] });
+		}
+		const result = ctx.worktrees.pruneMerged();
+		for (const moleculeId of result.pruned) {
+			ctx.conductor.emitEvent("worktree:cleaned", { moleculeId });
+		}
+		return ctx.json(result);
+	}
+
+	const deleteWorktreeMatch = path.match(/^\/api\/worktrees\/([^/]+)$/);
+	if (method === "DELETE" && deleteWorktreeMatch?.[1]) {
+		const moleculeId = decodeURIComponent(deleteWorktreeMatch[1]);
+		const cleaned = ctx.worktrees ? ctx.worktrees.cleanup(moleculeId) : false;
+		if (cleaned) {
+			ctx.conductor.emitEvent("worktree:cleaned", { moleculeId });
+		}
+		return ctx.json({ cleaned, moleculeId }, cleaned ? 200 : 404);
+	}
+
 	if (method === "GET" && path === "/api/formulas") {
 		const byName = new Map<
 			string,
