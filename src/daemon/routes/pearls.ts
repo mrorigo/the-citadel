@@ -71,7 +71,8 @@ async function handlePearlReadWriteRoutes(
 			pearls = await ctx.pearls.getAll();
 		}
 		const tickets = ctx.queue.getAllTickets();
-		return ctx.json({ pearls, tickets });
+		const telemetry = ctx.conductor.getAllTelemetry();
+		return ctx.json({ pearls, tickets, telemetry });
 	}
 
 	const diffMatch = path.match(/^\/api\/pearls\/([^/]+)\/diff$/);
@@ -123,6 +124,19 @@ async function handlePearlReadWriteRoutes(
 		});
 	}
 
+	const activityMatch = path.match(/^\/api\/pearls\/([^/]+)\/activity$/);
+	if (method === "GET" && activityMatch?.[1]) {
+		const id = decodeURIComponent(activityMatch[1]);
+		const q = url.searchParams.get("q") || undefined;
+		const kind = url.searchParams.get("kind") || undefined;
+		const limitParam = url.searchParams.get("limit");
+		const limit = limitParam ? Number.parseInt(limitParam, 10) : 200;
+		const store = ctx.conductor.getActivityStore();
+		const events = store ? store.list(id, { q, kind, limit: Number.isFinite(limit) ? limit : 200 }) : [];
+		const telemetry = ctx.conductor.getTelemetry(id) || null;
+		return ctx.json({ pearlId: id, events, telemetry });
+	}
+
 	const pearlDetailMatch = path.match(/^\/api\/pearls\/([^/]+)$/);
 	if (method === "GET" && pearlDetailMatch?.[1]) {
 		const id = decodeURIComponent(pearlDetailMatch[1]);
@@ -131,7 +145,8 @@ async function handlePearlReadWriteRoutes(
 		const latestTicket = ctx.queue.getLatestTicket(id);
 		const activeTicket = ctx.queue.getActiveTicket(id);
 		const session = ctx.queue.getSession(id);
-		return ctx.json({ pearl, comments, latestTicket, activeTicket, session });
+		const telemetry = ctx.conductor.getTelemetry(id) || null;
+		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry });
 	}
 
 	return null;

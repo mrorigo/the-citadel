@@ -272,16 +272,40 @@ export class ACPRuntime implements WorkerRuntime {
 					const u = update as Record<string, any>;
 					const used = typeof u.used === "number" ? u.used : 0;
 					const size = typeof u.size === "number" ? u.size : 0;
+					const costUsd =
+						typeof u.cost?.amount === "number"
+							? u.cost.amount
+							: typeof u.costUsd === "number"
+								? u.costUsd
+								: undefined;
+					const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
+					const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : undefined;
+					const rateLimitResetAt =
+						typeof u.rateLimitResetAt === "number" ? u.rateLimitResetAt : undefined;
 					const pct = size > 0 ? Math.round((used / size) * 100) : 0;
 					const fmt = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n));
 					req.onUpdate?.({
 						kind: "raw",
 						content: size > 0 ? `Context: ${fmt(used)} / ${fmt(size)} (${pct}%)` : `Context: ${fmt(used)} tokens`,
+						usage: {
+							usedTokens: used,
+							contextSize: size > 0 ? size : undefined,
+							inputTokens,
+							outputTokens,
+							costUsd,
+							rateLimitResetAt,
+						},
 					});
 				} else if (update.sessionUpdate === "session_info_update") {
 					const status = (update as Record<string, any>)._meta?.codex?.threadStatus?.type;
 					if (status) {
-						req.onUpdate?.({ kind: "raw", content: `Thread: ${status}` });
+						const isRateLimited =
+							typeof status === "string" && /rate.?limit|quota|429/i.test(status);
+						req.onUpdate?.({
+							kind: "raw",
+							content: `Thread: ${status}`,
+							activityState: isRateLimited ? "rate_limited" : undefined,
+						});
 					}
 				} else if (update.sessionUpdate !== "available_commands_update") {
 					req.onUpdate?.({ kind: "raw", content: `Event: ${update.sessionUpdate}` });

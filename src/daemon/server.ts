@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { loadConfig, resetConfig } from "../config";
 import { ConfigSchema } from "../config/schema";
+import { ActivityStore } from "../core/activity-store";
 import { BrainIndex, type BrainKind } from "../core/brain";
 import { FormulaRegistry, getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
@@ -114,6 +115,9 @@ export class DaemonServer {
 		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
+		this.conductor.setActivityStore(
+			new ActivityStore(join(this.brainRootDir, ".citadel", "activity.sqlite")),
+		);
 		if (options.activeProjectId !== undefined) {
 			this.activeProjectId = options.activeProjectId;
 		} else if (existsSync(join(this.brainRootDir, ".pearls"))) {
@@ -141,11 +145,65 @@ export class DaemonServer {
 	private getHealthChecks() {
 		const hasBin = (bin: string) =>
 			spawnSync("which", [bin], { stdio: "ignore" }).status === 0;
-		const acpCandidates = ["claude", "codex", "gemini", "opencode", "ollama"];
+		const home = homedir();
+		const presetSpecs: Array<{
+			preset: string;
+			bin: string;
+			authOk: () => boolean;
+			authHint: string;
+		}> = [
+			{
+				preset: "claude-code",
+				bin: "claude",
+				authOk: () => Boolean(process.env.ANTHROPIC_API_KEY) || existsSync(join(home, ".claude")),
+				authHint: "ANTHROPIC_API_KEY or ~/.claude",
+			},
+			{
+				preset: "codex",
+				bin: "codex",
+				authOk: () => Boolean(process.env.OPENAI_API_KEY) || existsSync(join(home, ".codex")),
+				authHint: "OPENAI_API_KEY or ~/.codex",
+			},
+			{
+				preset: "gemini",
+				bin: "gemini",
+				authOk: () => Boolean(process.env.GEMINI_API_KEY) || existsSync(join(home, ".gemini")),
+				authHint: "GEMINI_API_KEY or ~/.gemini",
+			},
+			{
+				preset: "opencode",
+				bin: "opencode",
+				authOk: () => existsSync(join(home, ".config", "opencode")) || existsSync(join(home, ".local", "share", "opencode")),
+				authHint: "~/.config/opencode",
+			},
+			{
+				preset: "ollama-opencode",
+				bin: "ollama",
+				authOk: () => true,
+				authHint: "local ollama",
+			},
+		];
+		const presets = presetSpecs.map((p) => ({
+			preset: p.preset,
+			command: p.bin,
+			installed: hasBin(p.bin),
+			authConfigured: p.authOk(),
+			authHint: p.authHint,
+		}));
+		const runners = this.runnerHub.listRunners();
+		const activeWorktrees = this.worktrees
+			? this.worktrees.list().filter((w) => w.status === "active").length
+			: 0;
 		return {
 			prl: hasBin("prl"),
 			git: hasBin("git"),
-			acpAgents: acpCandidates.filter((b) => hasBin(b)),
+			acpAgents: presets.filter((p) => p.installed).map((p) => p.command),
+			presets,
+			runners: {
+				online: runners.length,
+				total: runners.length,
+			},
+			activeWorktrees,
 			initialized: existsSync(join(this.brainRootDir, ".pearls")),
 		};
 	}
@@ -191,6 +249,9 @@ export class DaemonServer {
 			);
 			conductor.setSelfMcpUrl(`${this.url}/mcp`, this.token);
 			conductor.setRunnerHub(this.runnerHub, () => this.url);
+			conductor.setActivityStore(
+				new ActivityStore(join(projectPath, ".citadel", "activity.sqlite")),
+			);
 			bundle = {
 				conductor,
 				pearls,

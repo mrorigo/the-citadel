@@ -11,7 +11,8 @@ import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
 import { WorkerPool } from "../core/pool";
 import { getQueue, type WorkQueue } from "../core/queue";
-import { RuntimeRegistry, type RuntimeMcpServerConfig, type RuntimeOverride } from "../runtimes";
+import { RuntimeRegistry, type RuntimeActivityState, type RuntimeMcpServerConfig, type RuntimeOverride, type RuntimeTelemetry, type RuntimeUpdateEvent } from "../runtimes";
+import type { ActivityStore } from "../core/activity-store";
 import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
@@ -29,6 +30,7 @@ export type ConductorEventType =
 	| "decision:requested"
 	| "decision:resolved"
 	| "runtime:update"
+	| "runtime:state"
 	| "worktree:provisioned"
 	| "worktree:cleaned";
 
@@ -56,6 +58,8 @@ export class Conductor extends EventEmitter {
 	private selfMcpServer?: RuntimeMcpServerConfig;
 	private stuckSweeper: StuckWorkSweeper;
 	private lastStuckSweepAt = 0;
+	private telemetry = new Map<string, RuntimeTelemetry>();
+	private activityStore?: ActivityStore;
 
 	constructor(
 		pearls?: PearlsClient,
@@ -210,6 +214,13 @@ export class Conductor extends EventEmitter {
 									);
 								}
 
+								this.updateTelemetry(ticket.pearl_id, {
+									state: "starting",
+									role,
+									runtime: runtime.name,
+									model: runtimeOverride?.model,
+								});
+
 								const execResult = await runtime.execute({
 									pearl,
 									role,
@@ -220,15 +231,30 @@ export class Conductor extends EventEmitter {
 									model: runtimeOverride?.model,
 									mcpServers,
 									onUpdate: (update) => {
-										this.emitEvent("runtime:update", {
-											pearlId: ticket.pearl_id,
-											ticketId: ticket.id,
+										this.recordRuntimeUpdate(
+											ticket.pearl_id,
+											ticket.id,
 											role,
+											runtime.name,
+											runtimeOverride?.model,
 											update,
-										});
+										);
 									},
-									onPermissionRequest: async (permReq) =>
-										evaluatePermissionPolicy(permReq, this.config.autonomy),
+									onPermissionRequest: async (permReq) => {
+										this.updateTelemetry(ticket.pearl_id, {
+											state: "waiting_permission",
+											role,
+											runtime: runtime.name,
+											lastTool: permReq.toolName || permReq.title,
+										});
+										const res = await evaluatePermissionPolicy(permReq, this.config.autonomy);
+										this.updateTelemetry(ticket.pearl_id, {
+											state: res.decision === "needs_human" ? "waiting_decision" : "working",
+											role,
+											runtime: runtime.name,
+										});
+										return res;
+									},
 								});
 
 								if (execResult.sessionId) {
@@ -236,6 +262,13 @@ export class Conductor extends EventEmitter {
 								}
 
 								if (execResult.status === "failed") {
+									this.updateTelemetry(ticket.pearl_id, {
+										state: /rate.?limit|429|quota/i.test(execResult.error || "")
+											? "rate_limited"
+											: "idle",
+										role,
+										runtime: runtime.name,
+									});
 									throw new Error(execResult.error || `Runtime '${runtime.name}' failed`);
 								}
 
@@ -243,6 +276,11 @@ export class Conductor extends EventEmitter {
 								const finalPearl = await this.pearls.get(ticket.pearl_id);
 
 								if (execResult.status === "needs_human" || finalPearl.status === "needs_human") {
+									this.updateTelemetry(ticket.pearl_id, {
+										state: "waiting_decision",
+										role,
+										runtime: runtime.name,
+									});
 									logger.info(
 										`[${role}] Worker paused for human decision on ${ticket.pearl_id}.`,
 										{ pearlId: ticket.pearl_id },
@@ -257,6 +295,11 @@ export class Conductor extends EventEmitter {
 									});
 									return execResult.output;
 								}
+								this.updateTelemetry(ticket.pearl_id, {
+									state: "idle",
+									role,
+									runtime: runtime.name,
+								});
 
 								if (finalPearl.status === "in_progress") {
 									// ACP coding agents often complete their work and exit cleanly without invoking MCP submit_work.
@@ -406,6 +449,12 @@ export class Conductor extends EventEmitter {
 										: "";
 									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
+									this.updateTelemetry(ticket.pearl_id, {
+										state: "starting",
+										role: gkRole,
+										runtime: runtime.name,
+										model: gkCfg.model,
+									});
 									await runtime.execute({
 										pearl,
 										role: gkRole,
@@ -415,12 +464,20 @@ export class Conductor extends EventEmitter {
 										effort: gkCfg.effort,
 										mcpServers,
 										onUpdate: (update) => {
-											this.emitEvent("runtime:update", {
-												pearlId: ticket.pearl_id,
-												role: gkRole,
-												...update,
-											});
+											this.recordRuntimeUpdate(
+												ticket.pearl_id,
+												ticket.id,
+												gkRole,
+												runtime.name,
+												gkCfg.model,
+												update,
+											);
 										},
+									});
+									this.updateTelemetry(ticket.pearl_id, {
+										state: "idle",
+										role: gkRole,
+										runtime: runtime.name,
 									});
 								} else {
 									const agent = new EvaluatorAgent(undefined, this.pearls, gkRole);
@@ -934,6 +991,98 @@ export class Conductor extends EventEmitter {
 				Math.min(targetGatekeepers, gkCfg?.maxWorkers ?? 5),
 			);
 			await gkPool.resize(targetGatekeepers);
+		}
+	}
+
+	setActivityStore(store: ActivityStore): void {
+		this.activityStore = store;
+	}
+
+	getActivityStore(): ActivityStore | undefined {
+		return this.activityStore;
+	}
+
+	getTelemetry(pearlId: string): RuntimeTelemetry | undefined {
+		return this.telemetry.get(pearlId);
+	}
+
+	getAllTelemetry(): Record<string, RuntimeTelemetry> {
+		return Object.fromEntries(this.telemetry.entries());
+	}
+
+	updateTelemetry(
+		pearlId: string,
+		patch: {
+			state?: RuntimeActivityState;
+			role?: string;
+			runtime?: string;
+			model?: string;
+			lastTool?: string;
+			usage?: RuntimeUpdateEvent["usage"];
+		},
+	): RuntimeTelemetry {
+		const prev = this.telemetry.get(pearlId);
+		const next: RuntimeTelemetry = {
+			pearlId,
+			state: patch.state ?? prev?.state ?? "working",
+			role: patch.role ?? prev?.role,
+			runtime: patch.runtime ?? prev?.runtime,
+			model: patch.model ?? prev?.model,
+			lastTool: patch.lastTool ?? prev?.lastTool,
+			usage: patch.usage ? { ...(prev?.usage || {}), ...patch.usage } : prev?.usage,
+			updatedAt: Date.now(),
+		};
+		this.telemetry.set(pearlId, next);
+		this.emitEvent("runtime:state", { pearlId, telemetry: next });
+		return next;
+	}
+
+	private recordRuntimeUpdate(
+		pearlId: string,
+		ticketId: string,
+		role: string,
+		runtimeName: string,
+		model: string | undefined,
+		update: RuntimeUpdateEvent,
+	): void {
+		this.emitEvent("runtime:update", {
+			pearlId,
+			ticketId,
+			role,
+			update,
+		});
+
+		const content =
+			update.content ||
+			(update.toolName ? `${update.kind}: ${update.toolName}` : "");
+		if (this.activityStore && content) {
+			try {
+				this.activityStore.append({
+					pearlId,
+					kind: update.kind,
+					role,
+					toolName: update.toolName,
+					content,
+				});
+			} catch (err) {
+				logger.warn(`[ActivityStore] Failed to persist event for ${pearlId}: ${String(err)}`);
+			}
+		}
+
+		const prev = this.telemetry.get(pearlId);
+		const nextState: RuntimeActivityState = update.activityState ?? "working";
+		const stateChanged = !prev || prev.state !== nextState;
+		const usageChanged = Boolean(update.usage);
+		const toolChanged = Boolean(update.toolName && update.toolName !== prev?.lastTool);
+		if (stateChanged || usageChanged || toolChanged) {
+			this.updateTelemetry(pearlId, {
+				state: nextState,
+				role,
+				runtime: runtimeName,
+				model,
+				lastTool: update.toolName,
+				usage: update.usage,
+			});
 		}
 	}
 }

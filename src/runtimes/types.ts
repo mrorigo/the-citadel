@@ -25,12 +25,44 @@ export interface RuntimeMcpServerConfig {
 	headers?: Record<string, string>;
 }
 
+export type RuntimeActivityState =
+	| "starting"
+	| "working"
+	| "idle"
+	| "waiting_permission"
+	| "waiting_decision"
+	| "rate_limited"
+	| "disconnected"
+	| "stale";
+
+export interface RuntimeUsageMetrics {
+	usedTokens?: number;
+	contextSize?: number;
+	inputTokens?: number;
+	outputTokens?: number;
+	costUsd?: number;
+	rateLimitResetAt?: number;
+}
+
+export interface RuntimeTelemetry {
+	pearlId: string;
+	state: RuntimeActivityState;
+	role?: string;
+	runtime?: string;
+	model?: string;
+	lastTool?: string;
+	usage?: RuntimeUsageMetrics;
+	updatedAt: number;
+}
+
 export interface RuntimeUpdateEvent {
 	kind: "text" | "thought" | "tool_call" | "tool_result" | "plan" | "raw";
 	content?: string;
 	toolName?: string;
 	toolCallId?: string;
 	status?: string;
+	usage?: RuntimeUsageMetrics;
+	activityState?: RuntimeActivityState;
 	raw?: unknown;
 }
 
