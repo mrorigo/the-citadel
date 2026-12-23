@@ -218,10 +218,10 @@ export class WorkQueue {
 		);
 	}
 
-	/**
-	 * Reassign a pearl's active/latest ticket to a different role and make it immediately claimable.
-	 */
-	reassign(pearlId: string, targetRole: string, reason?: string): Ticket | null {
+	private resetTicketToQueued(
+		pearlId: string,
+		options?: { targetRole?: string; reason?: string },
+	): Ticket | null {
 		const tx = this.db.transaction(() => {
 			const latest = this.db
 				.query(
@@ -230,6 +230,7 @@ export class WorkQueue {
 				.get(pearlId) as Ticket | null;
 			if (!latest) return null;
 
+			const role = options?.targetRole ?? latest.target_role;
 			this.db.run(
 				`
         UPDATE tickets
@@ -238,11 +239,18 @@ export class WorkQueue {
             wake_at = NULL, blocked_reason = ?
         WHERE id = ?
       `,
-				[targetRole, reason ?? null, latest.id],
+				[role, options?.reason ?? null, latest.id],
 			);
 			return this.db.query(`SELECT * FROM tickets WHERE id = ?`).get(latest.id) as Ticket;
 		});
 		return tx();
+	}
+
+	/**
+	 * Reassign a pearl's active/latest ticket to a different role and make it immediately claimable.
+	 */
+	reassign(pearlId: string, targetRole: string, reason?: string): Ticket | null {
+		return this.resetTicketToQueued(pearlId, { targetRole, reason });
 	}
 
 	/**
@@ -274,27 +282,7 @@ export class WorkQueue {
 	 * Requeue a pearl's active or failed ticket back to queued state.
 	 */
 	requeue(pearlId: string, reason?: string): Ticket | null {
-		const tx = this.db.transaction(() => {
-			const latest = this.db
-				.query(
-					`SELECT * FROM tickets WHERE pearl_id = ? AND status IN ('queued', 'processing', 'failed') ORDER BY created_at DESC LIMIT 1`,
-				)
-				.get(pearlId) as Ticket | null;
-			if (!latest) return null;
-
-			this.db.run(
-				`
-        UPDATE tickets
-        SET status = 'queued', assignee_id = NULL, started_at = NULL,
-            heartbeat_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
-            wake_at = NULL, blocked_reason = ?
-        WHERE id = ?
-      `,
-				[reason ?? null, latest.id],
-			);
-			return this.db.query(`SELECT * FROM tickets WHERE id = ?`).get(latest.id) as Ticket;
-		});
-		return tx();
+		return this.resetTicketToQueued(pearlId, { reason });
 	}
 
 	/**
