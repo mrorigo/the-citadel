@@ -44,7 +44,7 @@ export const ConfigSchema = z.object({
 			maxWorkers: z.number().default(5),
 			loadFactor: z.number().default(1.0),
 			maxRetries: z.number().default(3),
-			autoCloseEpics: z.boolean().default(false),
+			autoCloseEpics: z.boolean().default(true),
 		}),
 	),
 

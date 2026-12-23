@@ -797,8 +797,16 @@ export class Conductor extends EventEmitter {
 		}
 	}
 
-	private async tryAutoCloseEpic(fresh: Pearl): Promise<boolean> {
-		if (!this.config.agents.gatekeeper?.autoCloseEpics) return false;
+	private isContainerPearl(pearl: Pearl): boolean {
+		return (
+			pearl.type === "epic" ||
+			pearl.type === "goal" ||
+			Boolean(pearl.labels?.includes("goal"))
+		);
+	}
+
+	async tryAutoCloseContainer(fresh: Pearl): Promise<boolean> {
+		if (this.config.agents.gatekeeper?.autoCloseEpics === false) return false;
 		const blockers = fresh.blockers || [];
 		const allPearls = await this.pearls.getAll();
 		const childrenIds = allPearls.filter((p) => p.parent === fresh.id).map((c) => c.id);
@@ -810,23 +818,36 @@ export class Conductor extends EventEmitter {
 		);
 		const validBlockers = blockerPearls.filter((b): b is Pearl => b !== null);
 		if (validBlockers.length > 0 && validBlockers.every((b) => b.status === "done")) {
+			const kind = fresh.type === "goal" || fresh.labels?.includes("goal") ? "Goal" : "Epic";
 			logger.info(
-				`[Router] Auto-closing Epic ${fresh.id} (all blockers and children completed)`,
+				`[Router] Auto-closing ${kind} ${fresh.id} (all blockers and children completed)`,
 				{ pearlId: fresh.id },
 			);
-			await this.pearls.update(fresh.id, {
+			const updated = await this.pearls.update(fresh.id, {
 				status: "done",
-				acceptance_test: "Auto-closed: All subtasks and children completed.",
+				acceptance_test: `Auto-closed: All subtasks and children completed.`,
 			});
+			this.emitEvent("pearl:updated", { pearlId: fresh.id, pearl: updated });
+			try {
+				await this.config.hooks?.onMoleculeDone?.(updated);
+			} catch (err) {
+				logger.warn(`[Router] onMoleculeDone hook failed for ${fresh.id}: ${String(err)}`);
+			}
+			if (fresh.parent) {
+				const parent = await this.pearls.get(fresh.parent).catch(() => null);
+				if (parent && parent.status !== "done" && this.isContainerPearl(parent)) {
+					await this.tryAutoCloseContainer(parent);
+				}
+			}
 			return true;
 		}
 		return false;
 	}
 
 	private async shouldSkipReadyPearl(fresh: Pearl): Promise<boolean> {
-		if (fresh.type === "epic") {
-			if (!(await this.tryAutoCloseEpic(fresh))) {
-				logger.info(`[Router] Skipping container/epic pearl ${fresh.id}`, {
+		if (this.isContainerPearl(fresh)) {
+			if (!(await this.tryAutoCloseContainer(fresh))) {
+				logger.info(`[Router] Skipping container pearl ${fresh.id}`, {
 					pearlId: fresh.id,
 				});
 			}
