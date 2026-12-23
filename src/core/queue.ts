@@ -26,12 +26,17 @@ export const TicketSchema = z.object({
 	started_at: z.number().nullable(),
 	completed_at: z.number().nullable(),
 	heartbeat_at: z.number().nullable(),
+	lease_expires_at: z.number().nullable().optional(),
+	wake_at: z.number().nullable().optional(),
+	blocked_reason: z.string().nullable().optional(),
 	retry_count: z.number(),
 	next_attempt_at: z.number().nullable(),
 	output: z.unknown().optional(),
 });
 
 export type Ticket = z.infer<typeof TicketSchema>;
+
+const DEFAULT_LEASE_MS = 300_000;
 
 // --- Queue Implementation ---
 
@@ -89,6 +94,18 @@ export class WorkQueue {
 			/* ignore */
 		}
 
+		for (const colDef of [
+			"lease_expires_at INTEGER",
+			"wake_at INTEGER",
+			"blocked_reason TEXT",
+		]) {
+			try {
+				this.db.run(`ALTER TABLE tickets ADD COLUMN ${colDef}`);
+			} catch {
+				/* ignore */
+			}
+		}
+
 		this.db.run(`
 			CREATE TABLE IF NOT EXISTS runtime_sessions (
 				pearl_id TEXT PRIMARY KEY,
@@ -99,7 +116,12 @@ export class WorkQueue {
 		`);
 	}
 
-	enqueue(pearlId: string, priority?: number, targetRole?: string): void {
+	enqueue(
+		pearlId: string,
+		priority?: number,
+		targetRole?: string,
+		options?: { wakeAt?: number; blockedReason?: string },
+	): void {
 		const id = crypto.randomUUID();
 		const now = Date.now();
 
@@ -121,10 +143,18 @@ export class WorkQueue {
 			}
 			this.db.run(
 				`
-      INSERT INTO tickets (id, pearl_id, status, priority, target_role, created_at, retry_count)
-      VALUES (?, ?, 'queued', ?, ?, ?, 0)
+      INSERT INTO tickets (id, pearl_id, status, priority, target_role, created_at, retry_count, wake_at, blocked_reason)
+      VALUES (?, ?, 'queued', ?, ?, ?, 0, ?, ?)
     `,
-				[id, pearlId, finalPriority, finalRole, now],
+				[
+					id,
+					pearlId,
+					finalPriority,
+					finalRole,
+					now,
+					options?.wakeAt ?? null,
+					options?.blockedReason ?? null,
+				],
 			);
 		});
 		tx();
@@ -133,7 +163,7 @@ export class WorkQueue {
 	/**
 	 * Claim a ticket for processing (The Hook)
 	 */
-	claim(assigneeId: string, role: string): Ticket | null {
+	claim(assigneeId: string, role: string, leaseMs: number = DEFAULT_LEASE_MS): Ticket | null {
 		// Atomic update to claim the highest priority, oldest ticket
 		// Bun SQLite is synchronous, so we can do this in a transaction
 
@@ -145,10 +175,11 @@ export class WorkQueue {
             SELECT * FROM tickets 
             WHERE status = 'queued' AND target_role = ? 
             AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+            AND (wake_at IS NULL OR wake_at <= ?)
             ORDER BY priority ASC, created_at ASC 
             LIMIT 1
         `)
-				.get(role, now) as Ticket | null;
+				.get(role, now, now) as Ticket | null;
 
 			if (!candidate) return null;
 
@@ -157,10 +188,10 @@ export class WorkQueue {
 			this.db.run(
 				`
             UPDATE tickets 
-            SET status = 'processing', assignee_id = ?, started_at = ?, heartbeat_at = ?
+            SET status = 'processing', assignee_id = ?, started_at = ?, heartbeat_at = ?, lease_expires_at = ?, blocked_reason = NULL
             WHERE id = ?
         `,
-				[assigneeId, now, now, candidate.id],
+				[assigneeId, now, now, now + leaseMs, candidate.id],
 			);
 
 			// Return fresh record
@@ -175,15 +206,126 @@ export class WorkQueue {
 	/**
 	 * Signal that the worker is still alive
 	 */
-	heartbeat(ticketId: string): void {
+	heartbeat(ticketId: string, leaseMs: number = DEFAULT_LEASE_MS): void {
+		const now = Date.now();
 		this.db.run(
 			`
         UPDATE tickets 
-        SET heartbeat_at = ? 
+        SET heartbeat_at = ?, lease_expires_at = ?
         WHERE id = ? AND status = 'processing'
     `,
-			[Date.now(), ticketId],
+			[now, now + leaseMs, ticketId],
 		);
+	}
+
+	/**
+	 * Reassign a pearl's active/latest ticket to a different role and make it immediately claimable.
+	 */
+	reassign(pearlId: string, targetRole: string, reason?: string): Ticket | null {
+		const tx = this.db.transaction(() => {
+			const latest = this.db
+				.query(
+					`SELECT * FROM tickets WHERE pearl_id = ? AND status IN ('queued', 'processing', 'failed') ORDER BY created_at DESC LIMIT 1`,
+				)
+				.get(pearlId) as Ticket | null;
+			if (!latest) return null;
+
+			this.db.run(
+				`
+        UPDATE tickets
+        SET target_role = ?, status = 'queued', assignee_id = NULL, started_at = NULL,
+            heartbeat_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
+            wake_at = NULL, blocked_reason = ?
+        WHERE id = ?
+      `,
+				[targetRole, reason ?? null, latest.id],
+			);
+			return this.db.query(`SELECT * FROM tickets WHERE id = ?`).get(latest.id) as Ticket;
+		});
+		return tx();
+	}
+
+	/**
+	 * Clear any backoff/wake timer on a pearl's queued or failed ticket so it can be claimed immediately.
+	 */
+	wakeNow(pearlId: string): Ticket | null {
+		const tx = this.db.transaction(() => {
+			const latest = this.db
+				.query(
+					`SELECT * FROM tickets WHERE pearl_id = ? AND status IN ('queued', 'failed') ORDER BY created_at DESC LIMIT 1`,
+				)
+				.get(pearlId) as Ticket | null;
+			if (!latest) return null;
+
+			this.db.run(
+				`
+        UPDATE tickets
+        SET status = 'queued', next_attempt_at = NULL, wake_at = NULL, blocked_reason = NULL
+        WHERE id = ?
+      `,
+				[latest.id],
+			);
+			return this.db.query(`SELECT * FROM tickets WHERE id = ?`).get(latest.id) as Ticket;
+		});
+		return tx();
+	}
+
+	/**
+	 * Requeue a pearl's active or failed ticket back to queued state.
+	 */
+	requeue(pearlId: string, reason?: string): Ticket | null {
+		const tx = this.db.transaction(() => {
+			const latest = this.db
+				.query(
+					`SELECT * FROM tickets WHERE pearl_id = ? AND status IN ('queued', 'processing', 'failed') ORDER BY created_at DESC LIMIT 1`,
+				)
+				.get(pearlId) as Ticket | null;
+			if (!latest) return null;
+
+			this.db.run(
+				`
+        UPDATE tickets
+        SET status = 'queued', assignee_id = NULL, started_at = NULL,
+            heartbeat_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
+            wake_at = NULL, blocked_reason = ?
+        WHERE id = ?
+      `,
+				[reason ?? null, latest.id],
+			);
+			return this.db.query(`SELECT * FROM tickets WHERE id = ?`).get(latest.id) as Ticket;
+		});
+		return tx();
+	}
+
+	/**
+	 * Requeue processing tickets whose lease has expired.
+	 */
+	expireStaleLeases(now: number = Date.now()): Ticket[] {
+		const tx = this.db.transaction(() => {
+			const stale = this.db
+				.query(
+					`SELECT * FROM tickets WHERE status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?`,
+				)
+				.all(now) as Ticket[];
+
+			for (const ticket of stale) {
+				logger.warn(
+					`[Queue] Lease expired for ticket ${ticket.id} (pearl ${ticket.pearl_id}, assignee ${ticket.assignee_id}); requeuing.`,
+				);
+				this.db.run(
+					`
+          UPDATE tickets
+          SET status = 'queued', assignee_id = NULL, started_at = NULL,
+              heartbeat_at = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
+              blocked_reason = 'lease_expired'
+          WHERE id = ?
+        `,
+					[ticket.id],
+				);
+			}
+			return stale;
+		});
+		return tx();
 	}
 
 	/**

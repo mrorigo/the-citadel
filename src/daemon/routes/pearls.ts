@@ -262,6 +262,72 @@ async function handlePearlActionRoutes(
 		return ctx.json({ pearl: updated, reset: true });
 	}
 
+	const reassignMatch = path.match(/^\/api\/pearls\/([^/]+)\/reassign$/);
+	if (method === "POST" && reassignMatch?.[1]) {
+		const id = decodeURIComponent(reassignMatch[1]);
+		const body = (await req.json()) as { role?: string; reason?: string };
+		const role = body.role?.trim();
+		if (!role) {
+			return ctx.json({ error: "Missing required field: role" }, 400);
+		}
+		const current = await ctx.pearls.get(id);
+		const ticket = ctx.queue.reassign(id, role, body.reason);
+		if (!ticket) {
+			ctx.queue.enqueue(id, current.priority, role);
+		}
+		const updated = await ctx.pearls.update(id, {
+			status: current.status === "in_progress" ? "open" : current.status,
+			assignee: role,
+		});
+		await ctx.pearls.addComment(
+			id,
+			`Reassigned queue ownership to role "${role}"${body.reason ? `: ${body.reason}` : ""}`,
+		);
+		ctx.conductor.emitEvent("ticket:queued", { pearlId: id, role });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, ticket, role });
+	}
+
+	const wakeMatch = path.match(/^\/api\/pearls\/([^/]+)\/wake$/);
+	if (method === "POST" && wakeMatch?.[1]) {
+		const id = decodeURIComponent(wakeMatch[1]);
+		const current = await ctx.pearls.get(id);
+		const ticket = ctx.queue.wakeNow(id);
+		if (!ticket && current.status === "open") {
+			ctx.queue.enqueue(id, current.priority, current.assignee || "worker");
+		}
+		await ctx.pearls.addComment(id, "Woken manually for immediate queue pickup.");
+		ctx.conductor.emitEvent("ticket:queued", { pearlId: id, role: ticket?.target_role || current.assignee || "worker" });
+		return ctx.json({ pearlId: id, woken: true, ticket });
+	}
+
+	const requeueMatch = path.match(/^\/api\/pearls\/([^/]+)\/requeue$/);
+	if (method === "POST" && requeueMatch?.[1]) {
+		const id = decodeURIComponent(requeueMatch[1]);
+		let body: { reason?: string } = {};
+		try {
+			body = (await req.json()) as { reason?: string };
+		} catch {
+			// optional body
+		}
+		const current = await ctx.pearls.get(id);
+		const ticket = ctx.queue.requeue(id, body.reason);
+		if (!ticket) {
+			ctx.queue.enqueue(id, current.priority, current.assignee || "worker");
+		}
+		const updated =
+			current.status === "in_progress"
+				? await ctx.pearls.update(id, { status: "open" })
+				: current;
+		await ctx.pearls.addComment(
+			id,
+			`Requeued manually${body.reason ? `: ${body.reason}` : ""}`,
+		);
+		ctx.conductor.emitEvent("ticket:queued", { pearlId: id, role: ticket?.target_role || current.assignee || "worker" });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, ticket, requeued: true });
+	}
+
 	return null;
 }
 

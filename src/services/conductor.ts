@@ -584,6 +584,23 @@ export class Conductor extends EventEmitter {
 		let nextDelay = 5000; // Default 5s
 
 		try {
+			const expired =
+				typeof this.queue.expireStaleLeases === "function"
+					? this.queue.expireStaleLeases()
+					: [];
+			for (const ticket of expired) {
+				await this.pearls
+					.addComment(
+						ticket.pearl_id,
+						`Queue lease expired (previous owner: ${ticket.assignee_id || ticket.target_role}); requeued automatically.`,
+					)
+					.catch(() => {});
+				this.emitEvent("ticket:queued", {
+					pearlId: ticket.pearl_id,
+					role: ticket.target_role,
+					reason: "lease_expired",
+				});
+			}
 			await this.cycleRouter();
 			await this.scalePools();
 
