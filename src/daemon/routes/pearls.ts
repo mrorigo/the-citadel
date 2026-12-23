@@ -30,9 +30,16 @@ async function handlePearlReadWriteRoutes(
 			description?: string;
 			priority?: 0 | 1 | 2 | 3 | 4;
 			labels?: string[];
-			runtime?: "ai-sdk" | "acp" | "docker-sandbox";
+			runtime?: "ai-sdk" | "acp" | "docker-sandbox" | "remote";
 			acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
 			model?: string;
+			proofs?: Array<{
+				kind: "command" | "file" | "pr" | "manual";
+				label: string;
+				command?: string;
+				path?: string;
+				required?: boolean;
+			}>;
 		};
 		if (!body.title?.trim()) {
 			return ctx.json({ error: "Missing required field: title" }, 400);
@@ -44,6 +51,15 @@ async function handlePearlReadWriteRoutes(
 				acpPreset: body.acpPreset,
 				model: body.model,
 			};
+		}
+		if (Array.isArray(body.proofs) && body.proofs.length > 0) {
+			context.required_proofs = body.proofs.map((p) => ({
+				kind: p.kind,
+				label: p.label,
+				command: p.command,
+				path: p.path,
+				required: p.required ?? true,
+			}));
 		}
 		const pearl = await ctx.pearls.create(body.title.trim(), {
 			description: body.description?.trim() || undefined,

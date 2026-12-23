@@ -99,6 +99,21 @@ const MCP_TOOLS = [
 				runtime: { type: "string", enum: ["ai-sdk", "acp", "docker-sandbox", "remote"] },
 				acpPreset: { type: "string", enum: ["claude-code", "codex", "gemini", "opencode", "ollama-opencode"] },
 				model: { type: "string" },
+				proofs: {
+					type: "array",
+					description: "Optional required acceptance/proof contracts validated before approval.",
+					items: {
+						type: "object",
+						required: ["kind", "label"],
+						properties: {
+							kind: { type: "string", enum: ["command", "file", "pr", "manual"] },
+							label: { type: "string" },
+							command: { type: "string" },
+							path: { type: "string" },
+							required: { type: "boolean" },
+						},
+					},
+				},
 			},
 		},
 	},
@@ -313,6 +328,16 @@ const MCP_TOOLS = [
 				workspace: { type: "string", description: "Optional workspace ID or name" },
 			},
 			required: ["pearlId"],
+		},
+	},
+	{
+		name: "get_goal",
+		description: "Inspect a goal's DAG status: child tickets, dependency blockers, ready vs blocked nodes, and what each blocked ticket is waiting on.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				goalId: { type: "string", description: "Goal pearl ID (omit to list all goals)" },
+			},
 		},
 	},
 	{
@@ -579,6 +604,43 @@ export class CitadelMcpHandler {
 			return { pearlId, count: events.length, events };
 		}
 
+		if (name === "get_goal") {
+			const goalRunner = new GoalRunner(pearls, workflowEngine);
+			const allGoals = await goalRunner.listGoals();
+			const goalId = args.goalId ? String(args.goalId) : undefined;
+			const selected = goalId ? allGoals.filter((g) => g.goal.id === goalId) : allGoals;
+			if (goalId && selected.length === 0) {
+				throw new Error(`Goal not found: ${goalId}`);
+			}
+			const enriched = selected.map((g) => {
+				const doneIds = new Set(g.tickets.filter((t) => t.status === "done").map((t) => t.id));
+				const nodes = g.tickets.map((t) => {
+					const openBlockers = (t.blockers || []).filter((b) => !doneIds.has(b));
+					const waitingOn =
+						t.status === "needs_human"
+							? "decision"
+							: openBlockers.length > 0
+								? "blocker"
+								: t.status === "in_progress"
+									? "running"
+									: t.status === "verify" || t.status === "review"
+										? "verification"
+										: "none";
+					return {
+						id: t.id,
+						title: t.title,
+						status: t.status,
+						blockers: t.blockers || [],
+						openBlockers,
+						ready: t.status === "open" && openBlockers.length === 0,
+						waitingOn,
+					};
+				});
+				return { goal: g.goal, stats: g.stats, nodes };
+			});
+			return goalId ? enriched[0] : { goals: enriched };
+		}
+
 		if (name === "control_ticket") {
 			const pearlId = String(args.pearlId || "");
 			const action = String(args.action || "");
@@ -593,11 +655,21 @@ export class CitadelMcpHandler {
 			if (action === "handover") {
 				queue.clearSession(pearlId);
 				const pearl = await pearls.get(pearlId);
-				const ctxObj = { ...(pearl.context || {}), handover_recap: note || "Handover requested via MCP operator" };
+				const comments = await pearls.listComments(pearlId).catch(() => []);
+				const recentComments = comments
+					.slice(-5)
+					.map((c) => `- [${c.author}] ${c.content}`)
+					.join("\n");
+				const recapParts = [
+					`Handover for ${pearl.id} (${pearl.title})`,
+					note ? `Operator note: ${note}` : "",
+					recentComments ? `Recent audit comments:\n${recentComments}` : "",
+				].filter(Boolean);
+				const ctxObj = { ...(pearl.context || {}), handover_recap: recapParts.join("\n\n") };
 				await pearls.update(pearlId, { status: "open", context: ctxObj });
 				queue.requeue(pearlId, "Handover via MCP operator");
 				conductor.emitEvent("ticket:queued", { pearlId });
-				return { pearlId, action, ok: true };
+				return { pearlId, action, ok: true, recap: ctxObj.handover_recap };
 			}
 			if (action === "reset") {
 				queue.resetPearl(pearlId);
@@ -648,6 +720,9 @@ export class CitadelMcpHandler {
 						acpPreset: args.acpPreset,
 						model: args.model,
 					};
+				}
+				if (Array.isArray(args.proofs) && args.proofs.length > 0) {
+					context.required_proofs = args.proofs;
 				}
 				const pearl = await pearls.create(title, {
 					description: args.description ? String(args.description) : undefined,

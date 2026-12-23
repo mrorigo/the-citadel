@@ -54,6 +54,7 @@ export interface ToolAnnotations {
 const READ_ONLY_TOOLS = new Set([
 	"list_tickets",
 	"get_ticket",
+	"get_goal",
 	"list_formulas",
 	"list_workspaces",
 	"get_factory_status",
@@ -111,6 +112,7 @@ const OPERATOR_TOOLS = new Set([
 	"get_ticket",
 	"create_ticket",
 	"create_goal",
+	"get_goal",
 	"list_formulas",
 	"instantiate_formula",
 	"resolve_decision",
@@ -126,6 +128,7 @@ export const WORKSPACE_SCOPED_TOOLS = new Set([
 	"get_ticket",
 	"create_ticket",
 	"create_goal",
+	"get_goal",
 	"list_formulas",
 	"instantiate_formula",
 	"resolve_decision",
