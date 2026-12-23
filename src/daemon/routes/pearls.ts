@@ -130,7 +130,8 @@ async function handlePearlReadWriteRoutes(
 		const comments = await ctx.pearls.listComments(id).catch(() => []);
 		const latestTicket = ctx.queue.getLatestTicket(id);
 		const activeTicket = ctx.queue.getActiveTicket(id);
-		return ctx.json({ pearl, comments, latestTicket, activeTicket });
+		const session = ctx.queue.getSession(id);
+		return ctx.json({ pearl, comments, latestTicket, activeTicket, session });
 	}
 
 	return null;
@@ -342,6 +343,90 @@ async function handlePearlActionRoutes(
 		ctx.conductor.emitEvent("ticket:queued", { pearlId: id, role: ticket?.target_role || current.assignee || "worker" });
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 		return ctx.json({ pearl: updated, ticket, requeued: true });
+	}
+
+	const resumeMatch = path.match(/^\/api\/pearls\/([^/]+)\/resume$/);
+	if (method === "POST" && resumeMatch?.[1]) {
+		const id = decodeURIComponent(resumeMatch[1]);
+		const current = await ctx.pearls.get(id);
+		const session = ctx.queue.getSession(id);
+		const ticket = ctx.queue.requeue(id, "manual_resume");
+		if (!ticket) {
+			ctx.queue.enqueue(id, current.priority, current.assignee || "worker");
+		}
+		const updated = await ctx.pearls.update(id, { status: "open" });
+		await ctx.pearls.addComment(
+			id,
+			session
+				? `Resuming saved ${session.runtime} session (${session.session_id}).`
+				: "Resuming task (no saved session; will start new session).",
+		);
+		ctx.conductor.emitEvent("ticket:queued", {
+			pearlId: id,
+			role: ticket?.target_role || current.assignee || "worker",
+		});
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, session, resumed: true });
+	}
+
+	const handoverMatch = path.match(/^\/api\/pearls\/([^/]+)\/handover$/);
+	if (method === "POST" && handoverMatch?.[1]) {
+		const id = decodeURIComponent(handoverMatch[1]);
+		let body: { note?: string; role?: string } = {};
+		try {
+			body = (await req.json()) as { note?: string; role?: string };
+		} catch {
+			// optional body
+		}
+		const current = await ctx.pearls.get(id);
+		const comments = await ctx.pearls.listComments(id).catch(() => []);
+		const moleculeId = current.parent || current.id;
+		const wt = ctx.worktrees?.get(moleculeId);
+		const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : ctx.brainRootDir;
+
+		const recentCommits = spawnSync("git", ["log", "-5", "--oneline"], { cwd, encoding: "utf-8" });
+		const gitStatus = spawnSync("git", ["status", "--short"], { cwd, encoding: "utf-8" });
+		const recentComments = comments
+			.slice(-5)
+			.map((c) => `- [${c.author}] ${c.content}`)
+			.join("\n");
+
+		const recapParts = [
+			body.note?.trim() ? `Operator handover note:\n${body.note.trim()}` : "",
+			recentComments ? `Recent audit log:\n${recentComments}` : "",
+			recentCommits.status === 0 && recentCommits.stdout.trim()
+				? `Recent commits:\n${recentCommits.stdout.trim()}`
+				: "",
+			gitStatus.status === 0 && gitStatus.stdout.trim()
+				? `Working tree status:\n${gitStatus.stdout.trim()}`
+				: "",
+		].filter(Boolean);
+		const handoverRecap = recapParts.join("\n\n") || "Fresh session handover requested.";
+
+		ctx.queue.clearSession(id);
+		const targetRole = body.role?.trim() || current.assignee || "worker";
+		const ticket = body.role?.trim()
+			? ctx.queue.reassign(id, targetRole, "handover")
+			: ctx.queue.requeue(id, "handover");
+		if (!ticket) {
+			ctx.queue.enqueue(id, current.priority, targetRole);
+		}
+
+		const updated = await ctx.pearls.update(id, {
+			status: "open",
+			assignee: targetRole,
+			context: {
+				...(current.context || {}),
+				handover_recap: handoverRecap,
+			},
+		});
+		await ctx.pearls.addComment(
+			id,
+			`Session handover prepared for role "${targetRole}" (previous session cleared; fresh session will receive recap).`,
+		);
+		ctx.conductor.emitEvent("ticket:queued", { pearlId: id, role: targetRole });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, handoverRecap, handedOver: true });
 	}
 
 	return null;

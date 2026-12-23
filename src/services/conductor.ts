@@ -182,6 +182,11 @@ export class Conductor extends EventEmitter {
 									prompt = `# HUMAN FOLLOW-UP FEEDBACK\n${followUp.trim()}\n\n${prompt}`;
 								}
 
+								const handoverRecap = pearl.context?.handover_recap;
+								if (typeof handoverRecap === "string" && handoverRecap.trim().length > 0) {
+									prompt = `# SESSION HANDOVER RECAP\n${handoverRecap.trim()}\n\n${prompt}`;
+								}
+
 								// Injection: Retry Reminder
 								if (ticket.retry_count > 0) {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off. Check the logs and current state to avoid repeating work.`;

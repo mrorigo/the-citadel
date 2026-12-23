@@ -603,6 +603,16 @@ export class WorkQueue {
 	}
 
 	/**
+	 * Clear saved runtime session ID so the next run starts a fresh session
+	 */
+	clearSession(pearlId: string): boolean {
+		const res = this.db.run(`DELETE FROM runtime_sessions WHERE pearl_id = ?`, [pearlId]) as {
+			changes: number;
+		};
+		return res.changes > 0;
+	}
+
+	/**
 	 * Close the database connection
 	 */
 	close(): void {
