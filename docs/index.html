@@ -580,6 +580,40 @@ labels = ["tag:production"]
         </div>
       </section>
 
+      <section id="engine">
+        <h2 class="section-title">Daemon, Fleet &amp; Protocol.</h2>
+        <p class="section-subtitle">
+          Run multiple repositories concurrently in a single daemon, offload work to remote machines,
+          and drive the entire factory from any MCP-capable agent or chat client.
+        </p>
+        <div class="grid">
+          <div class="card">
+            <h3>Concurrent multi-workspace daemon</h3>
+            <p>Each registered workspace runs its own isolated Conductor, SQLite queue, FTS5 activity store, and Git worktrees while sharing one daemon and runner fleet.</p>
+          </div>
+          <div class="card">
+            <h3>Role-scoped MCP (2026-07-28 &amp; 2025-11-25)</h3>
+            <p>Stateless <code>server/discover</code>, tool annotations, typed <code>outputSchema</code>, and coordinator resources — with strict <code>operator</code>, <code>worker</code>, and <code>gatekeeper</code> tool allowlists.</p>
+          </div>
+          <div class="card">
+            <h3>Remote runners over WebSocket</h3>
+            <p>Pair secondary Macs, Linux GPU boxes, or cloud VMs via <code>citadel runner</code> with outbound WebSocket + <code>git bundle</code> sync (zero inbound ports, zero SSH keys).</p>
+          </div>
+          <div class="card">
+            <h3>Durable leases, sweeper &amp; handover</h3>
+            <p>Renewable queue leases, automatic stuck-work recovery, deterministic session handover recaps, and automatic bottom-up closing of Molecule epics and Goals.</p>
+          </div>
+          <div class="card">
+            <h3>First-class proof contracts</h3>
+            <p>Declare required command, file, PR, or manual proofs on formulas or standalone tickets. Gatekeepers enforce passing proofs before approving work.</p>
+          </div>
+          <div class="card">
+            <h3>Zero-NAT ChatOps &amp; autonomy presets</h3>
+            <p>Route Decision Cards to Telegram (long-polling), Slack (Socket Mode), or signed webhooks, paired with 1-click autonomy presets (<code>strict-review</code> to <code>lights-out-safe</code>).</p>
+          </div>
+        </div>
+      </section>
+
       <section id="workflow">
         <h2 class="section-title">From intent to immutable record.</h2>
         <p class="section-subtitle">
