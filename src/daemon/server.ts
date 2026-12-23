@@ -13,12 +13,17 @@ import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, PearlsClient, getPearls } from "../core/pearls";
 import { ProjectRegistry } from "../core/projects";
 import { WorkQueue, getQueue } from "../core/queue";
+import { ChatOpsManager } from "../services/chatops/manager";
 import { Conductor, type ConductorEvent } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
 import { CitadelMcpHandler } from "./mcp-server";
 import { discoverPresetModels } from "./model-discovery";
+import {
+	handleChatOpsRoutes as dispatchChatOpsRoutes,
+	resolveInboundDecision,
+} from "./routes/chatops";
 import { handlePearlRoutes as dispatchPearlRoutes } from "./routes/pearls";
 import {
 	handleProjectRoutes as dispatchProjectRoutes,
@@ -80,6 +85,7 @@ export class DaemonServer {
 	private worktrees?: WorktreeManager;
 	private projectRegistry: ProjectRegistry;
 	private runnerHub: RunnerHub;
+	private chatOps: ChatOpsManager;
 	private activeProjectId: string | null;
 	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	private mcpHandler: CitadelMcpHandler;
@@ -113,6 +119,7 @@ export class DaemonServer {
 				},
 			});
 		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
+		this.chatOps = new ChatOpsManager();
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
 		this.conductor.setActivityStore(
@@ -402,6 +409,17 @@ export class DaemonServer {
 				)) ??
 				(await this.handleProjectRoutes(req, path, method)) ??
 				(await this.handleSystemRoutes(req, url, path, method)) ??
+				(await dispatchChatOpsRoutes(
+					{
+						chatOps: this.chatOps,
+						pearls: this.pearls,
+						conductor: this.conductor,
+						json: (data, status) => this.json(data, status),
+					},
+					req,
+					path,
+					method,
+				)) ??
 				(await this.handlePearlRoutes(req, url, path, method)) ??
 				(await this.handleWorkflowRoutes(req, path, method)) ??
 				(await this.handleBrainAndFormulaRoutes(req, path, method));
@@ -530,9 +548,39 @@ export class DaemonServer {
 
 		this.eventListener = (event: ConductorEvent) => {
 			this.broadcast(event);
+			if (event.type === "decision:requested") {
+				const pearl = event.pearl as
+					| {
+							id: string;
+							title: string;
+							context?: {
+								pending_decision?: {
+									question: string;
+									options?: Array<{ id: string; label: string; rationale?: string; recommended?: boolean }>;
+								};
+							};
+					  }
+					| undefined;
+				const pd = pearl?.context?.pending_decision;
+				if (pearl && pd) {
+					void this.chatOps.notifyDecision({
+						pearlId: pearl.id,
+						title: pearl.title,
+						question: pd.question,
+						options: pd.options || [],
+					});
+				}
+			}
 		};
 		this.conductor.on("event", this.eventListener);
 		this.runnerHub.startHeartbeatSweep();
+		void loadConfig({ cwd: this.brainRootDir, allowDefault: true })
+			.then((cfg) => {
+				this.chatOps.configure(cfg.notifications, (reply) =>
+					resolveInboundDecision(this.pearls, this.conductor, reply),
+				);
+			})
+			.catch(() => {});
 
 		this.server = Bun.serve<WsClientData>({
 			hostname: this.host,
@@ -682,6 +730,7 @@ export class DaemonServer {
 	}
 
 	public stop(): void {
+		this.chatOps.stop();
 		this.runnerHub.stop();
 		if (this.eventListener) {
 			this.conductor.off("event", this.eventListener);

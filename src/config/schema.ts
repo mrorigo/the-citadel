@@ -130,6 +130,39 @@ export const ConfigSchema = z.object({
 		fileEnabled: z.boolean().default(false),
 		rotation: z.enum(["daily", "none"]).default("none"),
 	}).optional(),
+
+	notifications: z
+		.object({
+			enabled: z.boolean().default(false),
+			quietMode: z.boolean().default(false),
+			uiBaseUrl: z.string().optional(),
+			callbackSecret: z.string().optional(),
+			webhook: z
+				.object({
+					enabled: z.boolean().default(false),
+					url: z.string().optional(),
+					secret: z.string().optional(),
+				})
+				.optional(),
+			telegram: z
+				.object({
+					enabled: z.boolean().default(false),
+					botToken: z.string().optional(),
+					chatId: z.string().optional(),
+					pollEnabled: z.boolean().default(true),
+				})
+				.optional(),
+			slack: z
+				.object({
+					enabled: z.boolean().default(false),
+					webhookUrl: z.string().optional(),
+					botToken: z.string().optional(),
+					appToken: z.string().optional(),
+					channelId: z.string().optional(),
+				})
+				.optional(),
+		})
+		.optional(),
 });
 
 export type CitadelConfig = z.infer<typeof ConfigSchema>;
