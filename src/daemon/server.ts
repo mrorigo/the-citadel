@@ -589,7 +589,9 @@ export class DaemonServer {
 				}
 			}
 		};
-		this.conductor.on("event", this.eventListener);
+		if (!this.activeProjectId) {
+			this.conductor.on("event", this.eventListener);
+		}
 		this.runnerHub.startHeartbeatSweep();
 		void loadConfig({ cwd: this.brainRootDir, allowDefault: true })
 			.then((cfg) => {
