@@ -180,10 +180,14 @@ export class Conductor extends EventEmitter {
 							}));
 
 							if (
-								this.selfMcpServer &&
+								this.selfMcpServer?.url &&
 								!mcpServers.some((s) => s.name === this.selfMcpServer?.name)
 							) {
-								mcpServers.push(this.selfMcpServer);
+								const sep = this.selfMcpServer.url.includes("?") ? "&" : "?";
+								mcpServers.push({
+									...this.selfMcpServer,
+									url: `${this.selfMcpServer.url}${sep}mode=worker`,
+								});
 							}
 
 							try {
@@ -453,7 +457,13 @@ export class Conductor extends EventEmitter {
 									const wt = this.worktrees?.get(moleculeId);
 									const workspacePath = wt && wt.status === "active" ? wt.path : process.cwd();
 									const mcpServers: RuntimeMcpServerConfig[] = [];
-									if (this.selfMcpServer) mcpServers.push(this.selfMcpServer);
+									if (this.selfMcpServer?.url) {
+										const sep = this.selfMcpServer.url.includes("?") ? "&" : "?";
+										mcpServers.push({
+											...this.selfMcpServer,
+											url: `${this.selfMcpServer.url}${sep}mode=gatekeeper`,
+										});
+									}
 
 									const workerRole = pearl.assignee || (pearl.context?.role as string) || "worker";
 									const isReadOnlyWorker = this.config.agents[workerRole]?.readOnly === true;

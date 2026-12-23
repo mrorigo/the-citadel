@@ -18,6 +18,7 @@ import { Conductor, type ConductorEvent } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
+import { parseMcpMode } from "./mcp-resources";
 import { CitadelMcpHandler } from "./mcp-server";
 import { discoverPresetModels } from "./model-discovery";
 import {
@@ -672,11 +673,12 @@ export class DaemonServer {
 							if (sessionId) extraHeaders["mcp-session-id"] = sessionId;
 
 							const wsParam = url.searchParams.get("workspace");
+							const mode = parseMcpMode(url.searchParams.get("mode"));
 							if (body.id === undefined || body.method?.startsWith("notifications/")) {
-								await this.mcpHandler.handle(body, wsParam).catch(() => {});
+								await this.mcpHandler.handle(body, wsParam, mode).catch(() => {});
 								return new Response(null, { status: 202, headers: extraHeaders });
 							}
-							const response = await this.mcpHandler.handle(body, wsParam);
+							const response = await this.mcpHandler.handle(body, wsParam, mode);
 							return new Response(JSON.stringify(response), {
 								status: 200,
 								headers: { "content-type": "application/json", ...extraHeaders },

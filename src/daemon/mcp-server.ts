@@ -6,6 +6,16 @@ import type { Conductor } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
 import { AskDecisionInputSchema, requestHumanDecision } from "../tools/decision";
+import {
+	MCP_RESOURCES,
+	type McpClientMode,
+	OPERATOR_GUIDE_MARKDOWN,
+	OPERATOR_INSTRUCTIONS,
+	SUPPORTED_MCP_VERSIONS,
+	getToolAnnotations,
+	isToolAllowedInMode,
+	negotiateProtocolVersion,
+} from "./mcp-resources";
 import { resolveInboundDecision } from "./routes/chatops";
 import type { RunnerHub } from "./runner-hub";
 import type { WorkspaceManager } from "./workspace-manager";
@@ -324,29 +334,88 @@ export class CitadelMcpHandler {
 	async handle(
 		rpc: JsonRpcRequest,
 		defaultWorkspace?: string | null,
+		mode: McpClientMode = "operator",
 	): Promise<Record<string, unknown>> {
 		try {
 			switch (rpc.method) {
-				case "initialize":
+				case "server/discover":
 					return this.ok(rpc.id, {
-						protocolVersion: "2025-03-26",
+						protocolVersions: [...SUPPORTED_MCP_VERSIONS],
 						serverInfo: { name: "citadel", version: "0.17.0" },
-						capabilities: { tools: {} },
+						capabilities: mode === "operator" ? { tools: {}, resources: {} } : { tools: {} },
+						...(mode === "operator" ? { instructions: OPERATOR_INSTRUCTIONS } : {}),
 					});
+
+				case "initialize": {
+					const negotiated = negotiateProtocolVersion(rpc.params?.protocolVersion);
+					return this.ok(rpc.id, {
+						protocolVersion: negotiated,
+						serverInfo: { name: "citadel", version: "0.17.0" },
+						capabilities: mode === "operator" ? { tools: {}, resources: {} } : { tools: {} },
+						...(mode === "operator" ? { instructions: OPERATOR_INSTRUCTIONS } : {}),
+					});
+				}
 
 				case "notifications/initialized":
 					return this.ok(rpc.id, {});
 
 				case "tools/list":
-					return this.ok(rpc.id, { tools: MCP_TOOLS });
+					return this.ok(rpc.id, {
+						tools: MCP_TOOLS.filter((t) => isToolAllowedInMode(t.name, mode)).map((t) => ({
+							...t,
+							annotations: getToolAnnotations(t.name),
+						})),
+					});
+
+				case "resources/list":
+					return this.ok(rpc.id, { resources: mode === "operator" ? MCP_RESOURCES : [] });
+
+				case "resources/read": {
+					if (mode !== "operator") {
+						return this.err(rpc.id, -32003, "Resources are only available in operator mode");
+					}
+					const uri = String(rpc.params?.uri || "");
+					if (uri === "citadel://guide/operator") {
+						return this.ok(rpc.id, {
+							contents: [
+								{
+									uri,
+									mimeType: "text/markdown",
+									text: OPERATOR_GUIDE_MARKDOWN,
+								},
+							],
+						});
+					}
+					if (uri === "citadel://factory/status") {
+						const status = await this.callTool("get_factory_status", {});
+						return this.ok(rpc.id, {
+							contents: [
+								{
+									uri,
+									mimeType: "application/json",
+									text: JSON.stringify(status, null, 2),
+								},
+							],
+						});
+					}
+					return this.err(rpc.id, -32002, `Resource not found: ${uri}`);
+				}
 
 				case "tools/call": {
 					const name = rpc.params?.name as string;
+					if (!isToolAllowedInMode(name, mode)) {
+						return this.err(
+							rpc.id,
+							-32003,
+							`Tool '${name}' is not permitted in '${mode}' MCP mode`,
+						);
+					}
 					const args = (rpc.params?.arguments || {}) as Record<string, unknown>;
 					const wsHint = (args.workspace as string | undefined) || defaultWorkspace || undefined;
 					const data = await this.callTool(name, args, wsHint);
 					return this.ok(rpc.id, {
 						content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+						structuredContent: data,
 					});
 				}
 
