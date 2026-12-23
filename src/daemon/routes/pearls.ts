@@ -309,8 +309,20 @@ async function handlePearlActionRoutes(
 	const resetMatch = path.match(/^\/api\/pearls\/([^/]+)\/reset$/);
 	if (method === "POST" && resetMatch?.[1]) {
 		const id = decodeURIComponent(resetMatch[1]);
+		const current = await ctx.pearls.get(id);
+		const cleanedLabels = (current.labels || []).filter(
+			(l) => l !== "escalation" && l !== "evaluator-incomplete",
+		);
+		const ctxObj = { ...(current.context || {}) } as Record<string, unknown>;
+		delete ctxObj.pending_decision;
+		delete ctxObj.rejection_count;
+		delete ctxObj.stale_recoveries;
 		ctx.queue.resetPearl(id);
-		const updated = await ctx.pearls.update(id, { status: "open" });
+		const updated = await ctx.pearls.update(id, {
+			status: "open",
+			labels: cleanedLabels,
+			context: ctxObj,
+		});
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 		return ctx.json({ pearl: updated, reset: true });
 	}
