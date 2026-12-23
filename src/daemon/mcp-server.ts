@@ -12,6 +12,8 @@ import {
 	OPERATOR_GUIDE_MARKDOWN,
 	OPERATOR_INSTRUCTIONS,
 	SUPPORTED_MCP_VERSIONS,
+	TOOL_OUTPUT_SCHEMAS,
+	WORKSPACE_SCOPED_TOOLS,
 	getToolAnnotations,
 	isToolAllowedInMode,
 	negotiateProtocolVersion,
@@ -85,14 +87,18 @@ const MCP_TOOLS = [
 	},
 	{
 		name: "create_ticket",
-		description: "Alias for instantiate_formula: instantiate a new Molecule from a Citadel Formula.",
+		description: "Create a standalone atomic Pearl ticket (without a formula).",
 		inputSchema: {
 			type: "object",
-			required: ["formula"],
+			required: ["title"],
 			properties: {
-				formula: { type: "string" },
-				vars: { type: "object", additionalProperties: { type: "string" } },
-				parentContextId: { type: "string" },
+				title: { type: "string" },
+				description: { type: "string" },
+				priority: { type: "number", minimum: 0, maximum: 4 },
+				labels: { type: "array", items: { type: "string" } },
+				runtime: { type: "string", enum: ["ai-sdk", "acp", "docker-sandbox", "remote"] },
+				acpPreset: { type: "string", enum: ["claude-code", "codex", "gemini", "opencode", "ollama-opencode"] },
+				model: { type: "string" },
 			},
 		},
 	},
@@ -310,6 +316,19 @@ const MCP_TOOLS = [
 		},
 	},
 	{
+		name: "control_ticket",
+		description: "Intervene on a specific pearl: requeue (resume), handover (fresh session with recap), or reset (clear tickets & session).",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId", "action"],
+			properties: {
+				pearlId: { type: "string" },
+				action: { type: "string", enum: ["requeue", "handover", "reset"] },
+				note: { type: "string", description: "Optional operator note for handover or requeue" },
+			},
+		},
+	},
+	{
 		name: "list_runners",
 		description: "List all connected remote runners, their tags, capabilities, and available job slots.",
 		inputSchema: { type: "object", properties: {} },
@@ -361,10 +380,34 @@ export class CitadelMcpHandler {
 
 				case "tools/list":
 					return this.ok(rpc.id, {
-						tools: MCP_TOOLS.filter((t) => isToolAllowedInMode(t.name, mode)).map((t) => ({
-							...t,
-							annotations: getToolAnnotations(t.name),
-						})),
+						tools: MCP_TOOLS.filter((t) => isToolAllowedInMode(t.name, mode)).map((t) => {
+							const schema = t.inputSchema as {
+								type: string;
+								properties?: Record<string, unknown>;
+								required?: string[];
+							};
+							const enrichedSchema =
+								mode === "operator" && WORKSPACE_SCOPED_TOOLS.has(t.name)
+									? {
+											...schema,
+											properties: {
+												...(schema.properties || {}),
+												workspace: {
+													type: "string",
+													description: "Optional workspace ID or name (defaults to active workspace)",
+												},
+											},
+										}
+									: schema;
+							return {
+								...t,
+								inputSchema: enrichedSchema,
+								annotations: getToolAnnotations(t.name),
+								...(TOOL_OUTPUT_SCHEMAS[t.name]
+									? { outputSchema: TOOL_OUTPUT_SCHEMAS[t.name] }
+									: {}),
+							};
+						}),
 					});
 
 				case "resources/list":
@@ -536,6 +579,35 @@ export class CitadelMcpHandler {
 			return { pearlId, count: events.length, events };
 		}
 
+		if (name === "control_ticket") {
+			const pearlId = String(args.pearlId || "");
+			const action = String(args.action || "");
+			const note = args.note ? String(args.note) : undefined;
+			const queue = conductor.getQueueInstance();
+			if (action === "requeue") {
+				queue.requeue(pearlId, note || "Requeued via MCP operator");
+				await pearls.update(pearlId, { status: "open" });
+				conductor.emitEvent("ticket:queued", { pearlId });
+				return { pearlId, action, ok: true };
+			}
+			if (action === "handover") {
+				queue.clearSession(pearlId);
+				const pearl = await pearls.get(pearlId);
+				const ctxObj = { ...(pearl.context || {}), handover_recap: note || "Handover requested via MCP operator" };
+				await pearls.update(pearlId, { status: "open", context: ctxObj });
+				queue.requeue(pearlId, "Handover via MCP operator");
+				conductor.emitEvent("ticket:queued", { pearlId });
+				return { pearlId, action, ok: true };
+			}
+			if (action === "reset") {
+				queue.resetPearl(pearlId);
+				await pearls.update(pearlId, { status: "open" });
+				conductor.emitEvent("pearl:updated", { pearlId });
+				return { pearlId, action, ok: true };
+			}
+			throw new Error(`Invalid control_ticket action: ${action}`);
+		}
+
 		switch (name) {
 			case "list_tickets": {
 				const statusArg = args.status as string | undefined;
@@ -567,13 +639,24 @@ export class CitadelMcpHandler {
 
 			case "instantiate_formula":
 			case "create_ticket": {
-				const formula = String(args.formula);
-				const vars = (args.vars as Record<string, string>) || {};
-				const parentContextId = args.parentContextId ? String(args.parentContextId) : undefined;
-				await workflowEngine.init();
-				const moleculeId = await workflowEngine.instantiateFormula(formula, vars, parentContextId);
-				conductor.emitEvent("pearl:updated", { pearlId: moleculeId, formula });
-				return { moleculeId };
+				const title = String(args.title || "").trim();
+				if (!title) throw new Error("Missing required field: title");
+				const context: Record<string, unknown> = {};
+				if (args.runtime || args.acpPreset || args.model) {
+					context.runtime_override = {
+						runtime: args.runtime,
+						acpPreset: args.acpPreset,
+						model: args.model,
+					};
+				}
+				const pearl = await pearls.create(title, {
+					description: args.description ? String(args.description) : undefined,
+					priority: typeof args.priority === "number" ? (args.priority as 0 | 1 | 2 | 3 | 4) : 2,
+					labels: Array.isArray(args.labels) ? args.labels.map(String) : undefined,
+					context: Object.keys(context).length > 0 ? context : undefined,
+				});
+				conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl });
+				return { pearl };
 			}
 
 			case "delegate_task": {

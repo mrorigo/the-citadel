@@ -54,9 +54,17 @@ describe("Citadel MCP Protocol (2026-07-28 + 2025-11-25/06-18)", () => {
 			method: "tools/list",
 		})) as any;
 		const listTickets = list.result.tools.find((t: any) => t.name === "list_tickets");
-		const failWork = list.result.tools.find((t: any) => t.name === "fail_work");
+		const createTicket = list.result.tools.find((t: any) => t.name === "create_ticket");
+		const listWorkspaces = list.result.tools.find((t: any) => t.name === "list_workspaces");
+		const operatorNames = list.result.tools.map((t: any) => t.name);
 		expect(listTickets.annotations.readOnlyHint).toBe(true);
-		expect(failWork.annotations.destructiveHint).toBe(true);
+		expect(listTickets.inputSchema.properties.workspace).toBeDefined();
+		expect(createTicket.inputSchema.properties.title).toBeDefined();
+		expect(createTicket.inputSchema.properties.workspace).toBeDefined();
+		expect(listWorkspaces.outputSchema).toBeDefined();
+		expect(operatorNames).toContain("control_ticket");
+		expect(operatorNames).not.toContain("approve_ticket");
+		expect(operatorNames).not.toContain("submit_work");
 
 		const call = (await mcp.handle({
 			jsonrpc: "2.0",
