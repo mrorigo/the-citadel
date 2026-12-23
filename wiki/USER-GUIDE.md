@@ -423,3 +423,12 @@ In `.citadel/config.json`, set `runtime: "remote"` on any worker or gatekeeper r
 - Runner tokens are stored as SHA-256 hashes in `~/.citadel/runners.json` and are never returned by `GET /api/runners`.
 - Revoke any paired runner at any time with `DELETE /api/runners/<runnerId-or-tokenId>`.
 - Use `wss://` (via Tailscale, Caddy, or Cloudflare Tunnel) when connecting runners over untrusted networks.
+
+---
+
+## 16. Operator Reliability: Leases, Sweeper, Session Handover & Proofs
+
+- **Queue Leases & Controls:** Every claimed ticket holds a renewable lease (`lease_expires_at`, refreshed every 10s by `Hook`). Expired leases are automatically requeued by `Conductor`. Operators can manually manage ownership via `POST /api/pearls/:id/reassign`, `POST /api/pearls/:id/wake`, and `POST /api/pearls/:id/requeue`.
+- **Stuck-Work Sweeper:** `Conductor` periodically classifies active pearls (`running-but-stale`, `orphaned-runtime`, `retry-exhausted`, while leaving `waiting-decision` and `waiting-ci` untouched). After `autonomy.maxStaleRecoveries` (default `1`), stuck tasks escalate to `needs_human` with a Decision Card (**Requeue & resume** / **Restart step fresh** / **Pause**).
+- **Session Continuity:** Saved ACP sessions are exposed on `GET /api/pearls/:id`. Use `POST /api/pearls/:id/resume` to resume the exact session, or `POST /api/pearls/:id/handover` to clear the old session and start a fresh one seeded with a deterministic recap of recent comments and worktree Git state.
+- **Proof & Acceptance Artifacts:** Formula steps can declare `proofs = [{ kind = "command", label = "Unit tests", command = "bun test", required = true }]`. Agents record results via the `record_proof` MCP tool (or operators via `POST /api/pearls/:id/proofs/run`), and `approve_work` blocks approval until every required proof has passed.

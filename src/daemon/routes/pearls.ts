@@ -429,6 +429,100 @@ async function handlePearlActionRoutes(
 		return ctx.json({ pearl: updated, handoverRecap, handedOver: true });
 	}
 
+	const proofMatch = path.match(/^\/api\/pearls\/([^/]+)\/proof$/);
+	if (method === "POST" && proofMatch?.[1]) {
+		const id = decodeURIComponent(proofMatch[1]);
+		const body = (await req.json()) as {
+			kind?: "command" | "file" | "pr" | "manual";
+			label?: string;
+			status?: "pass" | "fail";
+			command?: string;
+			output?: string;
+			url?: string;
+			recordedBy?: string;
+		};
+		if (!body.label?.trim()) {
+			return ctx.json({ error: "Missing required field: label" }, 400);
+		}
+		const current = await ctx.pearls.get(id);
+		const existingCtx = current.context || {};
+		const existingProofs = Array.isArray(existingCtx.proofs)
+			? [...(existingCtx.proofs as Array<Record<string, unknown>>)]
+			: [];
+		const artifact = {
+			kind: body.kind || "manual",
+			label: body.label.trim(),
+			status: body.status === "fail" ? "fail" : "pass",
+			command: body.command,
+			output: body.output?.slice(0, 4000),
+			url: body.url,
+			recorded_by: body.recordedBy || "human",
+			recorded_at: new Date().toISOString(),
+		};
+		existingProofs.push(artifact);
+		const updated = await ctx.pearls.update(id, {
+			context: { ...existingCtx, proofs: existingProofs },
+		});
+		await ctx.pearls.addComment(
+			id,
+			`Proof recorded [${artifact.status.toUpperCase()}] (${artifact.kind}): ${artifact.label}`,
+		);
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, proof: artifact }, 201);
+	}
+
+	const runProofsMatch = path.match(/^\/api\/pearls\/([^/]+)\/proofs\/run$/);
+	if (method === "POST" && runProofsMatch?.[1]) {
+		const id = decodeURIComponent(runProofsMatch[1]);
+		const current = await ctx.pearls.get(id);
+		const existingCtx = current.context || {};
+		const reqProofs = Array.isArray(existingCtx.required_proofs)
+			? (existingCtx.required_proofs as Array<{ kind: string; label: string; command?: string }>)
+			: [];
+		const commandProofs = reqProofs.filter((p) => p.kind === "command" && p.command?.trim());
+		const moleculeId = current.parent || current.id;
+		const wt = ctx.worktrees?.get(moleculeId);
+		const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : ctx.brainRootDir;
+
+		const existingProofs = Array.isArray(existingCtx.proofs)
+			? [...(existingCtx.proofs as Array<Record<string, unknown>>)]
+			: [];
+		const executed: Array<Record<string, unknown>> = [];
+
+		for (const cp of commandProofs) {
+			const res = spawnSync(cp.command!, {
+				cwd,
+				shell: true,
+				encoding: "utf-8",
+				timeout: 60_000,
+			});
+			const combined = `${res.stdout || ""}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
+			const artifact = {
+				kind: "command",
+				label: cp.label,
+				status: res.status === 0 ? "pass" : "fail",
+				command: cp.command,
+				output: combined.slice(0, 4000),
+				recorded_by: "runner",
+				recorded_at: new Date().toISOString(),
+			};
+			existingProofs.push(artifact);
+			executed.push(artifact);
+		}
+
+		const updated = await ctx.pearls.update(id, {
+			context: { ...existingCtx, proofs: existingProofs },
+		});
+		if (executed.length > 0) {
+			await ctx.pearls.addComment(
+				id,
+				`Executed ${executed.length} command proof(s): ${executed.map((e) => `${e.label}=${e.status}`).join(", ")}`,
+			);
+		}
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
+		return ctx.json({ pearl: updated, executed });
+	}
+
 	return null;
 }
 

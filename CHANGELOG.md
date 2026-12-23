@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-23
+
+### Added
+- **Durable Queue Leases & Ownership Controls (P0.1)**: Added `lease_expires_at`, `wake_at`, and `blocked_reason` to `WorkQueue`, automatic `expireStaleLeases()` sweep in `Conductor`, and `POST /api/pearls/:id/{reassign,wake,requeue}` endpoints with full Pearl audit trail.
+- **Stuck-Work Sweeper with Bounded Escalation (P0.2)**: Added `StuckWorkSweeper` (`classifyPearlHealth` + bounded `maxStaleRecoveries` auto-requeue → `needs_human` Decision Card escalation) and `autonomy.staleHeartbeatSeconds` / `autonomy.maxStaleRecoveries` config options.
+- **Session Continuity & Handover Recap (P0.3)**: Added `WorkQueue.clearSession()`, `session` metadata in `GET /api/pearls/:id`, `POST /api/pearls/:id/resume`, and `POST /api/pearls/:id/handover` (compiles deterministic recap from recent audit comments, worktree `git log`/`git status`, and operator note, injected into fresh worker prompts).
+- **First-Class Proof & Acceptance Artifacts (P0.4)**: Added `proofs` contract on `FormulaStepSchema`, `record_proof` MCP tool, Gatekeeper required-proof enforcement in `approve_work`/`approve_ticket`, and `POST /api/pearls/:id/proof` + `POST /api/pearls/:id/proofs/run` endpoints.
+- **Safe Worktree Pruning**: Added `WorktreeManager.isMergedAndClean()`, `cleanupIfMerged()`, `pruneMerged()`, and `DELETE /api/worktrees/:moleculeId` + `POST /api/worktrees/prune` routes.
+
+## [0.15.0] - 2026-12-23
+
+### Added
+- **Remote Runners**: Added `RunnerHub` (`/ws/runner`, SHA-256 hashed `~/.citadel/runners.json` token store, capability/tag selection, 15s heartbeat sweep), `GET/POST/DELETE /api/runners/*` + HTTP `git bundle` transfer routes, `RemoteWorkerRuntime` (`runtime: "remote"`), and `citadel runner` CLI client.
+
 ## [0.14.1] - 2026-12-22
 
 ### Added

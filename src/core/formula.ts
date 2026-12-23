@@ -14,6 +14,14 @@ export const FormulaVariableSchema = z.object({
 	default: z.string().optional(),
 });
 
+export const FormulaProofSchema = z.object({
+	kind: z.enum(["command", "file", "pr", "manual"]),
+	label: z.string(),
+	command: z.string().optional(),
+	path: z.string().optional(),
+	required: z.boolean().default(true),
+});
+
 export const FormulaStepSchema = z.object({
 	id: z.string(),
 	title: z.string(),
@@ -34,6 +42,7 @@ export const FormulaStepSchema = z.object({
 	labels: z.array(z.string()).optional(), // Custom labels for the pearl
 	agent: z.string().optional(), // Agent role assigned to perform this step
 	verifier: z.string().optional(), // Gatekeeper role assigned to verify this step
+	proofs: z.array(FormulaProofSchema).optional(), // Required proof/acceptance artifacts
 });
 
 export const FormulaSchema = z.object({

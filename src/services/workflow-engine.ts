@@ -146,6 +146,9 @@ export class WorkflowEngine {
 				if (step.verifier) {
 					finalContext.verifier = step.verifier;
 				}
+				if (step.proofs?.length) {
+					finalContext.required_proofs = step.proofs;
+				}
 
 				const pearl = await pearls.create(title, {
 					parent: rootPearl.id,

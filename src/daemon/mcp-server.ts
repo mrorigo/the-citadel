@@ -224,6 +224,23 @@ const MCP_TOOLS = [
 			},
 		},
 	},
+	{
+		name: "record_proof",
+		description: "Record a structured proof/acceptance artifact for a ticket (e.g. test command output, PR link, manual check).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				pearlId: { type: "string" },
+				kind: { type: "string", enum: ["command", "file", "pr", "manual"] },
+				label: { type: "string" },
+				status: { type: "string", enum: ["pass", "fail"] },
+				command: { type: "string" },
+				output: { type: "string" },
+				url: { type: "string" },
+			},
+			required: ["pearlId", "kind", "label", "status"],
+		},
+	},
 ];
 
 export class CitadelMcpHandler {
@@ -382,10 +399,62 @@ export class CitadelMcpHandler {
 				return { status: "failed", pearl: updated };
 			}
 
+			case "record_proof": {
+				const pearlId = String(args.pearlId);
+				const current = await pearls.get(pearlId);
+				const existingCtx = current.context || {};
+				const existingProofs = Array.isArray(existingCtx.proofs)
+					? [...(existingCtx.proofs as Array<Record<string, unknown>>)]
+					: [];
+				const artifact = {
+					kind: String(args.kind || "manual"),
+					label: String(args.label),
+					status: args.status === "pass" ? "pass" : "fail",
+					command: typeof args.command === "string" ? args.command : undefined,
+					output: typeof args.output === "string" ? args.output.slice(0, 4000) : undefined,
+					url: typeof args.url === "string" ? args.url : undefined,
+					recorded_by: "mcp",
+					recorded_at: new Date().toISOString(),
+				};
+				existingProofs.push(artifact);
+				const updated = await pearls.update(pearlId, {
+					context: { ...existingCtx, proofs: existingProofs },
+				});
+				await pearls.addComment(
+					pearlId,
+					`Proof recorded [${artifact.status.toUpperCase()}] (${artifact.kind}): ${artifact.label}`,
+				);
+				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+				return { recorded: true, proof: artifact };
+			}
+
 			case "approve_ticket":
 			case "approve_work": {
 				const pearlId = String(args.pearlId);
 				const note = String(args.acceptance_test || args.note || "Approved via MCP");
+				const current = await pearls.get(pearlId);
+				const reqProofs = Array.isArray(current.context?.required_proofs)
+					? (current.context.required_proofs as Array<{ label: string; required?: boolean }>)
+					: [];
+				const recordedProofs = Array.isArray(current.context?.proofs)
+					? (current.context.proofs as Array<{ label: string; status: string }>)
+					: [];
+				const missing = reqProofs
+					.filter((rp) => rp.required !== false)
+					.filter(
+						(rp) =>
+							!recordedProofs.some(
+								(p) => p.label.toLowerCase() === rp.label.toLowerCase() && p.status === "pass",
+							),
+					)
+					.map((rp) => rp.label);
+
+				if (missing.length > 0) {
+					throw new Error(
+						`Cannot approve ${pearlId}: missing passing required proofs: ${missing.join(", ")}. Record them with record_proof first.`,
+					);
+				}
+
 				const updated = await pearls.update(pearlId, {
 					status: "done",
 					acceptance_test: note,
