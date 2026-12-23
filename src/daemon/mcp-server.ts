@@ -2,6 +2,7 @@ import { getConfig } from "../config";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
+import { validateSubmissionEvidence } from "../core/submission-evidence";
 import type { Conductor } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
@@ -183,6 +184,10 @@ const MCP_TOOLS = [
 				pearlId: { type: "string" },
 				summary: { type: "string" },
 				output: {},
+				noChangesRequired: {
+					type: "boolean",
+					description: "Set true only if no file edits are genuinely needed (requires detailed summary).",
+				},
 			},
 		},
 	},
@@ -769,6 +774,19 @@ export class CitadelMcpHandler {
 				const pearlId = String(args.pearlId);
 				const summary = String(args.summary || "Work submitted via MCP");
 				const output = args.output !== undefined ? args.output : { summary };
+				const evidenceCheck = validateSubmissionEvidence(
+					typeof conductor.getRunEvidence === "function"
+						? conductor.getRunEvidence(pearlId)
+						: undefined,
+					{
+						summary,
+						output: args.output,
+						noChangesRequired: Boolean(args.noChangesRequired),
+					},
+				);
+				if (!evidenceCheck.ok) {
+					throw new Error(evidenceCheck.reason || "Submission evidence check failed");
+				}
 				const current = await pearls.get(pearlId);
 				if (current.status === "open") {
 					await pearls.update(pearlId, { status: "in_progress" });

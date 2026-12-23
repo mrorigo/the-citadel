@@ -14,6 +14,11 @@ import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
 import { WorkerPool } from "../core/pool";
+import {
+	type ActiveRunEvidence,
+	captureGitHead,
+	computeGitDelta,
+} from "../core/submission-evidence";
 import { getQueue, type WorkQueue } from "../core/queue";
 import { RuntimeRegistry, type RuntimeActivityState, type RuntimeMcpServerConfig, type RuntimeOverride, type RuntimeTelemetry, type RuntimeUpdateEvent } from "../runtimes";
 import type { ActivityStore } from "../core/activity-store";
@@ -65,6 +70,8 @@ export class Conductor extends EventEmitter {
 	private dataPiper: DataPiper;
 	private lastStuckSweepAt = 0;
 	private telemetry = new Map<string, RuntimeTelemetry>();
+	private runEvidence = new Map<string, ActiveRunEvidence>();
+	private lastRunDelta = new Map<string, string>();
 	private activityStore?: ActivityStore;
 
 	constructor(
@@ -232,6 +239,15 @@ export class Conductor extends EventEmitter {
 									runtime: runtime.name,
 									model: runtimeOverride?.model,
 								});
+								const isReadOnlyRole = this.config.agents[role]?.readOnly === true;
+								this.runEvidence.set(ticket.pearl_id, {
+									pearlId: ticket.pearl_id,
+									workspacePath,
+									headBefore: captureGitHead(workspacePath),
+									isReadOnly: isReadOnlyRole,
+									toolCallsCount: 0,
+									startedAt: Date.now(),
+								});
 
 								const execResult = await runtime.execute({
 									pearl,
@@ -276,6 +292,13 @@ export class Conductor extends EventEmitter {
 
 								if (execResult.sessionId) {
 									this.queue.saveSession(ticket.pearl_id, runtime.name, execResult.sessionId);
+								}
+								const activeEv = this.runEvidence.get(ticket.pearl_id);
+								if (activeEv) {
+									this.lastRunDelta.set(
+										ticket.pearl_id,
+										computeGitDelta(activeEv.workspacePath, activeEv.headBefore),
+									);
 								}
 
 								if (execResult.status === "failed") {
@@ -470,7 +493,11 @@ export class Conductor extends EventEmitter {
 									const readOnlyNote = isReadOnlyWorker
 										? `\nNOTE: The worker role "${workerRole}" is read-only (planning/analysis only). Do NOT require source-code edits or commits for this step; verify the submitted plan/output against the task description.`
 										: "";
-									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+									const runDelta = this.lastRunDelta.get(ticket.pearl_id);
+									const deltaSection = runDelta
+										? `\n\n## Mechanical Run Delta (Git)\n${runDelta}`
+										: "";
+									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
 									this.updateTelemetry(ticket.pearl_id, {
 										state: "starting",
@@ -1058,6 +1085,10 @@ export class Conductor extends EventEmitter {
 		return resolveEffectiveAutonomyPolicy(this.config.autonomy, overridePreset);
 	}
 
+	getRunEvidence(pearlId: string): ActiveRunEvidence | undefined {
+		return this.runEvidence.get(pearlId);
+	}
+
 	updateTelemetry(
 		pearlId: string,
 		patch: {
@@ -1130,6 +1161,15 @@ export class Conductor extends EventEmitter {
 			} catch (err) {
 				logger.warn(`[ActivityStore] Failed to persist event for ${pearlId}: ${String(err)}`);
 			}
+		}
+
+		if (
+			update.kind === "tool_call" &&
+			update.toolName &&
+			!/submit_work|fail_work|approve_work|reject_work/i.test(update.toolName)
+		) {
+			const ev = this.runEvidence.get(pearlId);
+			if (ev) ev.toolCallsCount += 1;
 		}
 
 		const prev = this.telemetry.get(pearlId);
