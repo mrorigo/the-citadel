@@ -6,9 +6,11 @@ import { resetConfig } from "../../config";
 import { ConfigSchema } from "../../config/schema";
 import type { ProjectRegistry } from "../../core/projects";
 import type { Conductor } from "../../services/conductor";
+import type { WorkspaceManager } from "../workspace-manager";
 
 export interface ProjectRouteContext {
 	projectRegistry: ProjectRegistry;
+	workspaceManager?: WorkspaceManager;
 	conductor: Conductor;
 	getActiveProjectId: () => string | null;
 	setActiveProjectId: (id: string | null) => void;
@@ -26,10 +28,28 @@ export async function handleProjectRoutes(
 	method: string,
 ): Promise<Response | null> {
 	if (method === "GET" && path === "/api/projects") {
+		const summaries = ctx.workspaceManager
+			? await ctx.workspaceManager.listSummaries()
+			: undefined;
 		return ctx.json({
 			activeProjectId: ctx.getActiveProjectId(),
 			projects: ctx.projectRegistry.list(),
+			summaries,
 		});
+	}
+
+	const startProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/start$/);
+	if (method === "POST" && startProjectMatch?.[1] && ctx.workspaceManager) {
+		const id = decodeURIComponent(startProjectMatch[1]);
+		const ws = await ctx.workspaceManager.startWorkspace(id);
+		return ctx.json({ projectId: id, running: ws.conductor.getStatus().running });
+	}
+
+	const stopProjectMatch = path.match(/^\/api\/projects\/([^/]+)\/stop$/);
+	if (method === "POST" && stopProjectMatch?.[1] && ctx.workspaceManager) {
+		const id = decodeURIComponent(stopProjectMatch[1]);
+		await ctx.workspaceManager.stopWorkspace(id);
+		return ctx.json({ projectId: id, running: false });
 	}
 
 	if (method === "POST" && path === "/api/projects") {

@@ -21,6 +21,7 @@ export const CONFIG_KEY = "config_cache";
 export interface LoadConfigOptions {
 	cwd?: string;
 	allowDefault?: boolean;
+	isolated?: boolean;
 }
 
 function interpolateEnv(value: unknown): unknown {
@@ -43,11 +44,13 @@ function interpolateEnv(value: unknown): unknown {
 export async function loadConfig(
 	options?: LoadConfigOptions,
 ): Promise<CitadelConfig> {
-	const existing = getGlobalSingleton<CitadelConfig | null>(
-		CONFIG_KEY,
-		() => null,
-	);
-	if (existing) return existing;
+	if (!options?.isolated) {
+		const existing = getGlobalSingleton<CitadelConfig | null>(
+			CONFIG_KEY,
+			() => null,
+		);
+		if (existing) return existing;
+	}
 
 	// Load .citadel/config.json in baseDir
 	const baseDir = options?.cwd || process.cwd();
@@ -123,7 +126,9 @@ export async function loadConfig(
 	}
 
 	const config = parsed.data;
-	setGlobalSingleton(CONFIG_KEY, config);
+	if (!options?.isolated) {
+		setGlobalSingleton(CONFIG_KEY, config);
+	}
 	logger.debug("[Config] Loaded from file/env");
 	return config;
 }

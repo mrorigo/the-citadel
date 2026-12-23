@@ -39,6 +39,7 @@ import {
 	handleWorkflowRoutes as dispatchWorkflowRoutes,
 } from "./routes/workflows";
 import { RunnerHub, type RunnerTokenRecord } from "./runner-hub";
+import { WorkspaceManager, type WorkspaceContext } from "./workspace-manager";
 
 export interface ProjectContextBundle {
 	conductor: Conductor;
@@ -86,6 +87,7 @@ export class DaemonServer {
 	private projectRegistry: ProjectRegistry;
 	private runnerHub: RunnerHub;
 	private chatOps: ChatOpsManager;
+	private workspaceManager: WorkspaceManager;
 	private activeProjectId: string | null;
 	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
 	private mcpHandler: CitadelMcpHandler;
@@ -122,9 +124,19 @@ export class DaemonServer {
 		this.chatOps = new ChatOpsManager();
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
-		this.conductor.setActivityStore(
-			new ActivityStore(join(this.brainRootDir, ".citadel", "activity.sqlite")),
+		const initialActivityStore = new ActivityStore(
+			join(this.brainRootDir, ".citadel", "activity.sqlite"),
 		);
+		this.conductor.setActivityStore(initialActivityStore);
+		this.workspaceManager = new WorkspaceManager({
+			projectRegistry: this.projectRegistry,
+			runnerHub: this.runnerHub,
+			getDaemonUrl: () => this.url,
+			daemonToken: options.token,
+			onEvent: (projectId, event) => {
+				this.broadcast({ ...event, projectId });
+			},
+		});
 		if (options.activeProjectId !== undefined) {
 			this.activeProjectId = options.activeProjectId;
 		} else if (existsSync(join(this.brainRootDir, ".pearls"))) {
@@ -137,10 +149,40 @@ export class DaemonServer {
 		} else {
 			this.activeProjectId = null;
 		}
+		if (this.activeProjectId) {
+			this.workspaceManager.registerExisting({
+				projectId: this.activeProjectId,
+				projectPath: this.brainRootDir,
+				config: ConfigSchema.parse({
+					providers: {},
+					agents: {},
+					pearls: {},
+				}),
+				conductor: this.conductor,
+				pearls: this.pearls,
+				queue: this.queue,
+				activityStore: initialActivityStore,
+				workflowEngine: this.workflowEngine,
+				goalRunner: this.goalRunner,
+				worktrees: this.worktrees,
+				chatOps: this.chatOps,
+				formulasDir: options.formulasDir || join(this.brainRootDir, ".citadel", "formulas"),
+				brainRootDir: this.brainRootDir,
+				hasCustomPearls: this.hasCustomPearls,
+			});
+		}
 		this.mcpHandler = new CitadelMcpHandler({
 			conductor: this.conductor,
 			pearls: this.pearls,
 			workflowEngine: this.workflowEngine,
+			workspaceManager: this.workspaceManager,
+			runnerHub: this.runnerHub,
+			getActiveWorkspaceId: () => this.activeProjectId,
+			selectWorkspace: async (projectId: string) => {
+				const proj = this.projectRegistry.get(projectId);
+				if (!proj) throw new Error(`Workspace not found: ${projectId}`);
+				await this.switchProjectContext(proj.path, proj.id);
+			},
 		});
 		this.host = options.host || "127.0.0.1";
 		this.port = options.port ?? 4141;
@@ -226,73 +268,46 @@ export class DaemonServer {
 	}
 
 	private async switchProjectContext(projectPath: string, projectId: string): Promise<void> {
-		// Cleanly stop previous conductor loop before switching workspaces
-		if (this.conductor.getStatus().running) {
-			await this.conductor.stop();
-		}
-
-		let bundle: ProjectContextBundle;
+		let ctx: WorkspaceContext;
 		if (this.onProjectSwitch) {
-			bundle = await this.onProjectSwitch(projectPath);
-		} else {
-			resetConfig();
-			const projectConfig = await loadConfig({ cwd: projectPath, allowDefault: true });
-			const pearls = new PearlsClient(join(projectPath, ".pearls"));
-			const queue = new WorkQueue(join(projectPath, ".citadel", "queue.sqlite"));
-			const formulasDir = join(projectPath, ".citadel", "formulas");
-			const registry = new FormulaRegistry(formulasDir);
-			const workflowEngine = new WorkflowEngine(registry, pearls);
-			const worktrees = new WorktreeManager({
-				repoRoot: projectPath,
-				basePort: projectConfig.worktree?.basePort,
-			});
-			const conductor = new Conductor(
-				pearls,
-				queue,
-				projectConfig,
-				undefined,
-				undefined,
-				worktrees,
-			);
-			conductor.setSelfMcpUrl(`${this.url}/mcp`, this.token);
-			conductor.setRunnerHub(this.runnerHub, () => this.url);
-			conductor.setActivityStore(
-				new ActivityStore(join(projectPath, ".citadel", "activity.sqlite")),
-			);
-			bundle = {
-				conductor,
-				pearls,
-				queue,
-				workflowEngine,
-				worktrees,
-				formulasDir,
-				brainRootDir: projectPath,
+			const bundle = await this.onProjectSwitch(projectPath);
+			const activityStore =
+				bundle.conductor.getActivityStore() ||
+				new ActivityStore(join(projectPath, ".citadel", "activity.sqlite"));
+			bundle.conductor.setActivityStore(activityStore);
+			bundle.conductor.setRunnerHub(this.runnerHub, () => this.url);
+			ctx = {
+				projectId,
+				projectPath,
+				config: await loadConfig({ cwd: projectPath, allowDefault: true, isolated: true }),
+				conductor: bundle.conductor,
+				pearls: bundle.pearls,
+				queue: bundle.queue,
+				activityStore,
+				workflowEngine: bundle.workflowEngine,
+				goalRunner: new GoalRunner(bundle.pearls, bundle.workflowEngine),
+				worktrees: bundle.worktrees,
+				chatOps: new ChatOpsManager(),
+				formulasDir: bundle.formulasDir,
+				brainRootDir: bundle.brainRootDir,
+				hasCustomPearls: false,
 			};
+			this.workspaceManager.registerExisting(ctx);
+		} else {
+			ctx = await this.workspaceManager.loadWorkspace(projectId, projectPath);
 		}
 
-		if (this.eventListener) {
-			this.conductor.off("event", this.eventListener);
-		}
-		this.conductor = bundle.conductor;
-		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
-		this.pearls = bundle.pearls;
-		this.queue = bundle.queue;
-		this.workflowEngine = bundle.workflowEngine;
-		this.worktrees = bundle.worktrees;
-		this.formulasDir = bundle.formulasDir;
-		this.brainRootDir = bundle.brainRootDir;
-		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
-		this.mcpHandler = new CitadelMcpHandler({
-			conductor: this.conductor,
-			pearls: this.pearls,
-			workflowEngine: this.workflowEngine,
-		});
+		this.conductor = ctx.conductor;
+		this.pearls = ctx.pearls;
+		this.queue = ctx.queue;
+		this.workflowEngine = ctx.workflowEngine;
+		this.worktrees = ctx.worktrees;
+		this.formulasDir = ctx.formulasDir;
+		this.brainRootDir = ctx.brainRootDir;
+		this.goalRunner = ctx.goalRunner;
+		this.chatOps = ctx.chatOps;
 		this.activeProjectId = projectId;
 		this.projectRegistry.setLastActiveId(projectId);
-
-		if (this.eventListener) {
-			this.conductor.on("event", this.eventListener);
-		}
 		this.conductor.emitEvent("project:switched", { projectId, path: projectPath });
 	}
 
@@ -434,6 +449,7 @@ export class DaemonServer {
 	private getProjectRouteContext() {
 		return {
 			projectRegistry: this.projectRegistry,
+			workspaceManager: this.workspaceManager,
 			conductor: this.conductor,
 			getActiveProjectId: () => this.activeProjectId,
 			setActiveProjectId: (id: string | null) => {
@@ -655,11 +671,12 @@ export class DaemonServer {
 							};
 							if (sessionId) extraHeaders["mcp-session-id"] = sessionId;
 
+							const wsParam = url.searchParams.get("workspace");
 							if (body.id === undefined || body.method?.startsWith("notifications/")) {
-								await this.mcpHandler.handle(body).catch(() => {});
+								await this.mcpHandler.handle(body, wsParam).catch(() => {});
 								return new Response(null, { status: 202, headers: extraHeaders });
 							}
-							const response = await this.mcpHandler.handle(body);
+							const response = await this.mcpHandler.handle(body, wsParam);
 							return new Response(JSON.stringify(response), {
 								status: 200,
 								headers: { "content-type": "application/json", ...extraHeaders },
@@ -730,6 +747,7 @@ export class DaemonServer {
 	}
 
 	public stop(): void {
+		void this.workspaceManager.stopAll();
 		this.chatOps.stop();
 		this.runnerHub.stop();
 		if (this.eventListener) {

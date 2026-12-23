@@ -6,11 +6,18 @@ import type { Conductor } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
 import { AskDecisionInputSchema, requestHumanDecision } from "../tools/decision";
+import { resolveInboundDecision } from "./routes/chatops";
+import type { RunnerHub } from "./runner-hub";
+import type { WorkspaceManager } from "./workspace-manager";
 
 export interface CitadelMcpDeps {
 	conductor: Conductor;
 	pearls: PearlsClient;
 	workflowEngine: WorkflowEngine;
+	workspaceManager?: WorkspaceManager;
+	runnerHub?: RunnerHub;
+	getActiveWorkspaceId?: () => string | null;
+	selectWorkspace?: (projectId: string) => Promise<void>;
 }
 
 interface JsonRpcRequest {
@@ -241,6 +248,62 @@ const MCP_TOOLS = [
 			required: ["pearlId", "kind", "label", "status"],
 		},
 	},
+	{
+		name: "list_workspaces",
+		description: "List all registered workspaces with live running status, active tickets, and pending decision counts.",
+		inputSchema: { type: "object", properties: {} },
+	},
+	{
+		name: "control_workspace",
+		description: "Start, stop, or select a workspace by ID or name without stopping other running workspaces.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				workspace: { type: "string", description: "Workspace ID or name" },
+				action: { type: "string", enum: ["start", "stop", "select"] },
+			},
+			required: ["workspace", "action"],
+		},
+	},
+	{
+		name: "get_factory_status",
+		description: "Get a cross-workspace factory rollup: all workspaces, pending decisions, live telemetry, and connected remote runners.",
+		inputSchema: { type: "object", properties: {} },
+	},
+	{
+		name: "resolve_decision",
+		description: "Resolve a pending human Decision Card on a pearl (canonically updates context, adds audit comment, and resumes).",
+		inputSchema: {
+			type: "object",
+			properties: {
+				pearlId: { type: "string" },
+				optionId: { type: "string" },
+				freeText: { type: "string" },
+				workspace: { type: "string", description: "Optional workspace ID or name" },
+			},
+			required: ["pearlId"],
+		},
+	},
+	{
+		name: "search_activity",
+		description: "Full-text search (FTS5) across a pearl's durable redacted activity & tool history.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				pearlId: { type: "string" },
+				query: { type: "string" },
+				kind: { type: "string" },
+				limit: { type: "number" },
+				workspace: { type: "string", description: "Optional workspace ID or name" },
+			},
+			required: ["pearlId"],
+		},
+	},
+	{
+		name: "list_runners",
+		description: "List all connected remote runners, their tags, capabilities, and available job slots.",
+		inputSchema: { type: "object", properties: {} },
+	},
 ];
 
 export class CitadelMcpHandler {
@@ -258,13 +321,16 @@ export class CitadelMcpHandler {
 		return { jsonrpc: "2.0" as const, id: id ?? null, error: { code, message } };
 	}
 
-	async handle(rpc: JsonRpcRequest): Promise<Record<string, unknown>> {
+	async handle(
+		rpc: JsonRpcRequest,
+		defaultWorkspace?: string | null,
+	): Promise<Record<string, unknown>> {
 		try {
 			switch (rpc.method) {
 				case "initialize":
 					return this.ok(rpc.id, {
 						protocolVersion: "2025-03-26",
-						serverInfo: { name: "citadel", version: "0.13.0" },
+						serverInfo: { name: "citadel", version: "0.17.0" },
 						capabilities: { tools: {} },
 					});
 
@@ -277,7 +343,8 @@ export class CitadelMcpHandler {
 				case "tools/call": {
 					const name = rpc.params?.name as string;
 					const args = (rpc.params?.arguments || {}) as Record<string, unknown>;
-					const data = await this.callTool(name, args);
+					const wsHint = (args.workspace as string | undefined) || defaultWorkspace || undefined;
+					const data = await this.callTool(name, args, wsHint);
 					return this.ok(rpc.id, {
 						content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
 					});
@@ -293,8 +360,112 @@ export class CitadelMcpHandler {
 		}
 	}
 
-	private async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
-		const { pearls, conductor, workflowEngine } = this.deps;
+	private async resolveScopedDeps(workspaceHint?: string): Promise<{
+		conductor: Conductor;
+		pearls: PearlsClient;
+		workflowEngine: WorkflowEngine;
+	}> {
+		if (workspaceHint && this.deps.workspaceManager) {
+			const resolvedId = this.deps.workspaceManager.resolveId(workspaceHint);
+			if (!resolvedId) {
+				throw new Error(`Workspace not found: ${workspaceHint}`);
+			}
+			const ctx = await this.deps.workspaceManager.getOrLoad(resolvedId);
+			return {
+				conductor: ctx.conductor,
+				pearls: ctx.pearls,
+				workflowEngine: ctx.workflowEngine,
+			};
+		}
+		return {
+			conductor: this.deps.conductor,
+			pearls: this.deps.pearls,
+			workflowEngine: this.deps.workflowEngine,
+		};
+	}
+
+	private async callTool(
+		name: string,
+		args: Record<string, unknown>,
+		workspaceHint?: string,
+	): Promise<unknown> {
+		if (name === "list_workspaces") {
+			const summaries = this.deps.workspaceManager
+				? await this.deps.workspaceManager.listSummaries()
+				: [];
+			return {
+				activeWorkspaceId: this.deps.getActiveWorkspaceId?.() ?? null,
+				workspaces: summaries,
+			};
+		}
+		if (name === "control_workspace") {
+			const wm = this.deps.workspaceManager;
+			if (!wm) throw new Error("WorkspaceManager not available");
+			const target = wm.resolveId(String(args.workspace || ""));
+			if (!target) throw new Error(`Workspace not found: ${String(args.workspace || "")}`);
+			const action = String(args.action || "");
+			if (action === "start") {
+				const ctx = await wm.startWorkspace(target);
+				return { workspaceId: target, running: ctx.conductor.getStatus().running };
+			}
+			if (action === "stop") {
+				await wm.stopWorkspace(target);
+				return { workspaceId: target, running: false };
+			}
+			if (action === "select") {
+				await this.deps.selectWorkspace?.(target);
+				return { workspaceId: target, selected: true };
+			}
+			throw new Error(`Invalid action: ${action}`);
+		}
+		if (name === "list_runners") {
+			const runners = this.deps.runnerHub ? this.deps.runnerHub.listRunners() : [];
+			return { online: runners.length, runners };
+		}
+		if (name === "get_factory_status") {
+			const workspaces = this.deps.workspaceManager
+				? await this.deps.workspaceManager.listSummaries()
+				: [];
+			const telemetry: Record<string, unknown> = {};
+			if (this.deps.workspaceManager) {
+				for (const ctx of this.deps.workspaceManager.getAllLoaded()) {
+					telemetry[ctx.projectId] = ctx.conductor.getAllTelemetry();
+				}
+			}
+			const runners = this.deps.runnerHub ? this.deps.runnerHub.listRunners() : [];
+			return {
+				activeWorkspaceId: this.deps.getActiveWorkspaceId?.() ?? null,
+				workspaces,
+				telemetry,
+				runners: { online: runners.length, list: runners },
+			};
+		}
+
+		const scoped = await this.resolveScopedDeps(workspaceHint);
+		const { pearls, conductor, workflowEngine } = scoped;
+
+		if (name === "resolve_decision") {
+			const pearlId = String(args.pearlId || "");
+			return resolveInboundDecision(pearls, conductor, {
+				pearlId,
+				optionId: args.optionId ? String(args.optionId) : undefined,
+				freeText: args.freeText ? String(args.freeText) : undefined,
+				resolvedBy: "mcp-operator",
+				channel: "mcp",
+			});
+		}
+		if (name === "search_activity") {
+			const pearlId = String(args.pearlId || "");
+			const store = conductor.getActivityStore();
+			const events = store
+				? store.list(pearlId, {
+						q: args.query ? String(args.query) : undefined,
+						kind: args.kind ? String(args.kind) : undefined,
+						limit: typeof args.limit === "number" ? args.limit : 100,
+					})
+				: [];
+			return { pearlId, count: events.length, events };
+		}
 
 		switch (name) {
 			case "list_tickets": {

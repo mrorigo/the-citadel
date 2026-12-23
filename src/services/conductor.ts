@@ -9,7 +9,7 @@ import {
 	type EffectiveAutonomyPolicy,
 } from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
-import { getInstructionService } from "../core/instruction";
+import { InstructionService } from "../core/instruction";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
@@ -19,7 +19,7 @@ import { RuntimeRegistry, type RuntimeActivityState, type RuntimeMcpServerConfig
 import type { ActivityStore } from "../core/activity-store";
 import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
-import { getPiper } from "./piper";
+import { DataPiper } from "./piper";
 import { StuckWorkSweeper } from "./stuck-sweeper";
 import type { WorktreeManager } from "./worktree-manager";
 
@@ -61,6 +61,8 @@ export class Conductor extends EventEmitter {
 	private worktrees?: WorktreeManager;
 	private selfMcpServer?: RuntimeMcpServerConfig;
 	private stuckSweeper: StuckWorkSweeper;
+	private instructionService: InstructionService;
+	private dataPiper: DataPiper;
 	private lastStuckSweepAt = 0;
 	private telemetry = new Map<string, RuntimeTelemetry>();
 	private activityStore?: ActivityStore;
@@ -84,6 +86,8 @@ export class Conductor extends EventEmitter {
 			maxStaleRecoveries: this.config.autonomy?.maxStaleRecoveries ?? 1,
 			onEvent: (type, payload) => this.emitEvent(type, payload),
 		});
+		this.instructionService = new InstructionService(this.pearls);
+		this.dataPiper = new DataPiper(this.pearls);
 
 		// Debug parallel test issue
 		// @ts-expect-error
@@ -206,7 +210,7 @@ export class Conductor extends EventEmitter {
 								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)
 								let systemInstructions: string | undefined;
 								if (runtime.name !== "ai-sdk") {
-									systemInstructions = await getInstructionService(this.pearls).buildPrompt(
+									systemInstructions = await this.instructionService.buildPrompt(
 										{
 											role,
 											pearlId: ticket.pearl_id,
@@ -875,7 +879,7 @@ export class Conductor extends EventEmitter {
 
 			if (await this.shouldSkipReadyPearl(fresh)) continue;
 
-			const piped = await getPiper().pipeData(pearl.id);
+			const piped = await this.dataPiper.pipeData(pearl.id);
 			if (piped) {
 				logger.info(`[Router] Piped data for ${pearl.id}`);
 			}
