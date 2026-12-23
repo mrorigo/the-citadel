@@ -92,6 +92,8 @@ export const ConfigSchema = z.object({
 			maxFilesChanged: z.number().int().positive().default(25),
 			maxLinesChanged: z.number().int().positive().default(1000),
 			maxRejections: z.number().int().min(1).default(2),
+			staleHeartbeatSeconds: z.number().int().min(15).default(120),
+			maxStaleRecoveries: z.number().int().min(0).default(1),
 		})
 		.optional(),
 

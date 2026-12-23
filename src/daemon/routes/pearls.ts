@@ -185,12 +185,28 @@ async function handlePearlActionRoutes(
 			? [...(existingContext.decisions as unknown[]), resolution]
 			: [resolution];
 
+		const pendingMeta = existingContext.pending_decision as
+			| { source?: string; question?: string; context_refs?: string[] }
+			| undefined;
+		const isStuckDecision = pendingMeta?.source === "stuck_sweeper";
+
+		if (isStuckDecision && body.optionId === "reset") {
+			ctx.queue.resetPearl(id);
+		} else if (isStuckDecision && body.optionId === "requeue") {
+			ctx.queue.requeue(id, "human_requeue");
+		}
+
+		const nextStatus =
+			isStuckDecision && body.optionId === "abort" ? "needs_human" : "open";
+
 		const updated = await ctx.pearls.update(id, {
-			status: "open",
+			status: nextStatus,
 			context: {
 				...existingContext,
+				pending_decision: null,
 				last_decision: resolution,
 				decisions: history,
+				...(isStuckDecision ? { stale_recoveries: 0, stuck_reason: null } : {}),
 			},
 			// @ts-expect-error remove_labels is supported by PearlsClient.update
 			remove_labels: ["hitl", "escalation", "needs_human"],

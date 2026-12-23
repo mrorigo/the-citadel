@@ -15,6 +15,7 @@ import { RuntimeRegistry, type RuntimeMcpServerConfig, type RuntimeOverride } fr
 import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
 import { getPiper } from "./piper";
+import { StuckWorkSweeper } from "./stuck-sweeper";
 import type { WorktreeManager } from "./worktree-manager";
 
 export type ConductorEventType =
@@ -53,6 +54,8 @@ export class Conductor extends EventEmitter {
 	private runtimes: RuntimeRegistry;
 	private worktrees?: WorktreeManager;
 	private selfMcpServer?: RuntimeMcpServerConfig;
+	private stuckSweeper: StuckWorkSweeper;
+	private lastStuckSweepAt = 0;
 
 	constructor(
 		pearls?: PearlsClient,
@@ -68,6 +71,11 @@ export class Conductor extends EventEmitter {
 		this.config = config || getConfig();
 		this.runtimes = runtimes || new RuntimeRegistry();
 		this.worktrees = worktrees;
+		this.stuckSweeper = new StuckWorkSweeper(this.pearls, this.queue, {
+			staleHeartbeatMs: (this.config.autonomy?.staleHeartbeatSeconds ?? 120) * 1000,
+			maxStaleRecoveries: this.config.autonomy?.maxStaleRecoveries ?? 1,
+			onEvent: (type, payload) => this.emitEvent(type, payload),
+		});
 
 		// Debug parallel test issue
 		// @ts-expect-error
@@ -602,6 +610,12 @@ export class Conductor extends EventEmitter {
 				});
 			}
 			await this.cycleRouter();
+			if (Date.now() - this.lastStuckSweepAt >= 30_000) {
+				this.lastStuckSweepAt = Date.now();
+				await this.stuckSweeper.sweep().catch((err) => {
+					logger.warn(`[Conductor] Stuck-work sweep error: ${String(err)}`);
+				});
+			}
 			await this.scalePools();
 
 			// Success! Reset failures
