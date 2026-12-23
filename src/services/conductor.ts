@@ -1100,13 +1100,28 @@ export class Conductor extends EventEmitter {
 			update,
 		});
 
-		const content =
+		const raw = update.raw as Record<string, any> | undefined;
+		const extractedFromRaw =
+			(Array.isArray(raw?.content)
+				? raw.content
+						.map((c: any) => c?.content?.text ?? c?.text)
+						.filter(Boolean)
+						.join("\n")
+				: "") ||
+			(Array.isArray(raw?.locations) && raw.locations[0]?.path
+				? String(raw.locations[0].path)
+				: "") ||
+			(typeof raw?.rawInput?.command === "string" ? raw.rawInput.command : "");
+		const rawContent =
 			update.content ||
+			extractedFromRaw ||
 			(update.toolName ? `${update.kind}: ${update.toolName}` : "");
+		const content = rawContent.length > 1500 ? `${rawContent.slice(0, 1500)}…` : rawContent;
 		if (this.activityStore && content) {
 			try {
 				this.activityStore.append({
 					pearlId,
+					ticketId,
 					kind: update.kind,
 					role,
 					toolName: update.toolName,

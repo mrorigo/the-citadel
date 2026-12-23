@@ -5,6 +5,7 @@ import { dirname, resolve } from "node:path";
 export interface ActivityRecord {
 	id: number;
 	pearl_id: string;
+	ticket_id: string | null;
 	ts: number;
 	kind: string;
 	role: string | null;
@@ -13,6 +14,8 @@ export interface ActivityRecord {
 }
 
 const MAX_EVENTS_PER_PEARL = 5000;
+const COALESCE_WINDOW_MS = 15_000;
+const COALESCE_MAX_CHARS = 16_000;
 
 const SECRET_PATTERNS: Array<{ pattern: RegExp; replacement: string }> = [
 	{ pattern: /Bearer\s+[A-Za-z0-9._\-~+/]+=*/gi, replacement: "Bearer [REDACTED]" },
@@ -52,6 +55,7 @@ export class ActivityStore {
 			CREATE TABLE IF NOT EXISTS activity_events (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
 				pearl_id TEXT NOT NULL,
+				ticket_id TEXT,
 				ts INTEGER NOT NULL,
 				kind TEXT NOT NULL,
 				role TEXT,
@@ -59,6 +63,12 @@ export class ActivityStore {
 				content TEXT NOT NULL
 			)
 		`);
+
+		try {
+			this.db.run(`ALTER TABLE activity_events ADD COLUMN ticket_id TEXT`);
+		} catch {
+			/* already exists */
+		}
 
 		this.db.run(
 			`CREATE INDEX IF NOT EXISTS idx_activity_pearl_ts ON activity_events(pearl_id, id DESC)`,
@@ -87,10 +97,20 @@ export class ActivityStore {
 				VALUES ('delete', old.id, old.content, COALESCE(old.tool_name, ''), old.pearl_id);
 			END
 		`);
+
+		this.db.run(`
+			CREATE TRIGGER IF NOT EXISTS activity_events_au AFTER UPDATE ON activity_events BEGIN
+				INSERT INTO activity_fts(activity_fts, rowid, content, tool_name, pearl_id)
+				VALUES ('delete', old.id, old.content, COALESCE(old.tool_name, ''), old.pearl_id);
+				INSERT INTO activity_fts(rowid, content, tool_name, pearl_id)
+				VALUES (new.id, new.content, COALESCE(new.tool_name, ''), new.pearl_id);
+			END
+		`);
 	}
 
 	append(entry: {
 		pearlId: string;
+		ticketId?: string;
 		kind: string;
 		content: string;
 		role?: string;
@@ -99,16 +119,57 @@ export class ActivityStore {
 	}): number {
 		const sanitized = redactSecrets(entry.content);
 		const ts = entry.ts ?? Date.now();
+		const ticketId = entry.ticketId ?? null;
+		const role = entry.role ?? null;
+
+		// Coalesce consecutive streaming text/thought chunks for the same run
+		if (entry.kind === "text" || entry.kind === "thought") {
+			const latest = this.db
+				.query(
+					`SELECT id, ticket_id, ts, kind, role, content
+					 FROM activity_events
+					 WHERE pearl_id = $pearl_id
+					 ORDER BY id DESC
+					 LIMIT 1`,
+				)
+				.get({ $pearl_id: entry.pearlId }) as
+				| {
+						id: number;
+						ticket_id: string | null;
+						ts: number;
+						kind: string;
+						role: string | null;
+						content: string;
+				  }
+				| null;
+
+			if (
+				latest &&
+				latest.kind === entry.kind &&
+				latest.role === role &&
+				latest.ticket_id === ticketId &&
+				ts - latest.ts <= COALESCE_WINDOW_MS &&
+				latest.content.length + sanitized.length <= COALESCE_MAX_CHARS
+			) {
+				const merged = latest.content + sanitized;
+				this.db
+					.query(`UPDATE activity_events SET content = $content, ts = $ts WHERE id = $id`)
+					.run({ $content: merged, $ts: ts, $id: latest.id });
+				return latest.id;
+			}
+		}
+
 		const res = this.db
 			.query(
-				`INSERT INTO activity_events (pearl_id, ts, kind, role, tool_name, content)
-				 VALUES ($pearl_id, $ts, $kind, $role, $tool_name, $content)`,
+				`INSERT INTO activity_events (pearl_id, ticket_id, ts, kind, role, tool_name, content)
+				 VALUES ($pearl_id, $ticket_id, $ts, $kind, $role, $tool_name, $content)`,
 			)
 			.run({
 				$pearl_id: entry.pearlId,
+				$ticket_id: ticketId,
 				$ts: ts,
 				$kind: entry.kind,
-				$role: entry.role ?? null,
+				$role: role,
 				$tool_name: entry.toolName ?? null,
 				$content: sanitized,
 			});

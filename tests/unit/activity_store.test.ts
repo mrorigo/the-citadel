@@ -65,4 +65,23 @@ describe("ActivityStore", () => {
 
 		store.close();
 	});
+
+	it("coalesces consecutive text/thought chunks for the same ticket_id and keeps FTS updated", () => {
+		const store = createStore();
+		const now = Date.now();
+		store.append({ pearlId: "prl-c", ticketId: "t-1", kind: "text", role: "worker", content: "Hello ", ts: now });
+		store.append({ pearlId: "prl-c", ticketId: "t-1", kind: "text", role: "worker", content: "world!", ts: now + 50 });
+		store.append({ pearlId: "prl-c", ticketId: "t-2", kind: "text", role: "gatekeeper", content: "Approved.", ts: now + 100 });
+
+		const rows = store.list("prl-c");
+		expect(rows).toHaveLength(2);
+		expect(rows[0]?.ticket_id).toBe("t-1");
+		expect(rows[0]?.content).toBe("Hello world!");
+		expect(rows[1]?.ticket_id).toBe("t-2");
+
+		const fts = store.list("prl-c", { q: "world" });
+		expect(fts).toHaveLength(1);
+		expect(fts[0]?.content).toBe("Hello world!");
+		store.close();
+	});
 });
