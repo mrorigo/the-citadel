@@ -3,7 +3,11 @@ import { EvaluatorAgent } from "../agents/evaluator";
 import { getConfig } from "../config";
 import { type CitadelConfig, isGatekeeperRole } from "../config/schema";
 import { AgentStepLimitReachedError } from "../core/agent";
-import { evaluatePermissionPolicy } from "../core/autonomy";
+import {
+	evaluatePermissionPolicy,
+	resolveEffectiveAutonomyPolicy,
+	type EffectiveAutonomyPolicy,
+} from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
 import { getInstructionService } from "../core/instruction";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
@@ -247,7 +251,12 @@ export class Conductor extends EventEmitter {
 											runtime: runtime.name,
 											lastTool: permReq.toolName || permReq.title,
 										});
-										const res = await evaluatePermissionPolicy(permReq, this.config.autonomy);
+										const effective = this.getEffectivePolicy(
+											typeof pearl.context?.autonomy_preset === "string"
+												? pearl.context.autonomy_preset
+												: undefined,
+										);
+										const res = await evaluatePermissionPolicy(permReq, effective.policy);
 										this.updateTelemetry(ticket.pearl_id, {
 											state: res.decision === "needs_human" ? "waiting_decision" : "working",
 											role,
@@ -1008,6 +1017,10 @@ export class Conductor extends EventEmitter {
 
 	getAllTelemetry(): Record<string, RuntimeTelemetry> {
 		return Object.fromEntries(this.telemetry.entries());
+	}
+
+	getEffectivePolicy(overridePreset?: string): EffectiveAutonomyPolicy {
+		return resolveEffectiveAutonomyPolicy(this.config.autonomy, overridePreset);
 	}
 
 	updateTelemetry(

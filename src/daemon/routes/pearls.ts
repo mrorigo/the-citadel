@@ -146,7 +146,12 @@ async function handlePearlReadWriteRoutes(
 		const activeTicket = ctx.queue.getActiveTicket(id);
 		const session = ctx.queue.getSession(id);
 		const telemetry = ctx.conductor.getTelemetry(id) || null;
-		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry });
+		const overridePreset =
+			typeof pearl.context?.autonomy_preset === "string"
+				? pearl.context.autonomy_preset
+				: undefined;
+		const effectivePolicy = ctx.conductor.getEffectivePolicy(overridePreset);
+		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry, effectivePolicy });
 	}
 
 	return null;

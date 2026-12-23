@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-23
+
+### Added
+- **Runtime Observability & FTS5 Activity Store (P1.1)**: Added normalized runtime states (`starting`, `working`, `idle`, `waiting_permission`, `waiting_decision`, `rate_limited`, `disconnected`, `stale`), structured token/context/cost/rate-limit telemetry (`runtime:state` WS events), durable redacted `.citadel/activity.sqlite` with SQLite FTS5 (`GET /api/pearls/:id/activity?q=&kind=`), and extended `/api/health` ACP preset & auth diagnostics.
+- **Pluggable ChatOps & Needs-You Routing (P1.2)**: Added `ChatOpsManager` with zero-NAT bidirectional `TelegramAdapter` (`getUpdates` long-polling + inline buttons + `/reply`), `SlackAdapter` (Incoming Webhook or Bot Token + Socket Mode outbound WS), `WebhookAdapter` (HMAC-SHA256 signed), `POST /api/chatops/test`, and signed `POST /api/chatops/callback` routing through canonical decision resolution.
+- **Named Autonomy Presets & Effective Policy (P1.3)**: Added `AUTONOMY_PRESETS` (`strict-review`, `trusted-local`, `lights-out-safe`, `remote-worker-sandboxed`), `resolveEffectiveAutonomyPolicy()` with per-ticket `autonomy_preset` override support, and `effectivePolicy` on `GET /api/pearls/:id`.
+
 ## [0.16.0] - 2026-12-23
 
 ### Added

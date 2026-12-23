@@ -432,3 +432,11 @@ In `.citadel/config.json`, set `runtime: "remote"` on any worker or gatekeeper r
 - **Stuck-Work Sweeper:** `Conductor` periodically classifies active pearls (`running-but-stale`, `orphaned-runtime`, `retry-exhausted`, while leaving `waiting-decision` and `waiting-ci` untouched). After `autonomy.maxStaleRecoveries` (default `1`), stuck tasks escalate to `needs_human` with a Decision Card (**Requeue & resume** / **Restart step fresh** / **Pause**).
 - **Session Continuity:** Saved ACP sessions are exposed on `GET /api/pearls/:id`. Use `POST /api/pearls/:id/resume` to resume the exact session, or `POST /api/pearls/:id/handover` to clear the old session and start a fresh one seeded with a deterministic recap of recent comments and worktree Git state.
 - **Proof & Acceptance Artifacts:** Formula steps can declare `proofs = [{ kind = "command", label = "Unit tests", command = "bun test", required = true }]`. Agents record results via the `record_proof` MCP tool (or operators via `POST /api/pearls/:id/proofs/run`), and `approve_work` blocks approval until every required proof has passed.
+
+---
+
+## 17. Runtime Observability, ChatOps & Autonomy Presets
+
+- **Runtime Telemetry & Activity Search:** `Conductor` tracks normalized runtime states (`starting`, `working`, `waiting_permission`, `waiting_decision`, `rate_limited`, `stale`, `idle`) and structured usage metrics (context tokens, cost, rate-limit reset). All runtime updates are redacted for common secrets and indexed in `.citadel/activity.sqlite` (FTS5), queryable via `GET /api/pearls/:id/activity?q=<query>&kind=<kind>`.
+- **ChatOps & Needs-You Routing:** Configure `notifications` in `.citadel/config.json` to route Decision Cards to **Telegram** (bidirectional long-polling behind NAT, inline buttons, `/reply <pearlId> <text>`), **Slack** (Incoming Webhook or Bot Token + Socket Mode), or a **Generic Webhook** (HMAC-SHA256 signed). Test with `POST /api/chatops/test` or submit signed replies to `POST /api/chatops/callback`.
+- **Autonomy Presets:** Set `autonomy.preset` (or per-ticket `context.autonomy_preset`) to `"strict-review"`, `"trusted-local"`, `"lights-out-safe"`, or `"remote-worker-sandboxed"`. Resolved policies are enforced during permission evaluation and exposed as `effectivePolicy` on `GET /api/pearls/:id`.

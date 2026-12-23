@@ -1,7 +1,14 @@
 import { minimatch } from "minimatch";
 import type { RuntimePermissionRequest } from "../runtimes/types";
 
+export type AutonomyPresetName =
+	| "strict-review"
+	| "trusted-local"
+	| "lights-out-safe"
+	| "remote-worker-sandboxed";
+
 export interface AutonomyPolicy {
+	preset?: AutonomyPresetName;
 	lightsOut: boolean;
 	autoMerge: boolean;
 	requireHumanApprovalOn: string[];
@@ -10,6 +17,7 @@ export interface AutonomyPolicy {
 	maxFilesChanged?: number;
 	maxLinesChanged?: number;
 	maxRejections?: number;
+	preferredRuntime?: "ai-sdk" | "acp" | "docker-sandbox" | "remote";
 }
 
 export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
@@ -22,6 +30,108 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
 	maxLinesChanged: 1000,
 	maxRejections: 2,
 };
+
+export const AUTONOMY_PRESETS: Record<
+	AutonomyPresetName,
+	{ label: string; description: string; policy: Partial<AutonomyPolicy> }
+> = {
+	"strict-review": {
+		label: "Strict Review",
+		description: "Human approval on all PRs, tight diff fences, and extra protected paths.",
+		policy: {
+			lightsOut: false,
+			autoMerge: false,
+			maxFilesChanged: 15,
+			maxLinesChanged: 500,
+			maxRejections: 2,
+			requireHumanApprovalOn: [
+				"**/auth/**",
+				"**/billing/**",
+				"**/migrations/**",
+				"**/.github/**",
+				"**/package.json",
+			],
+		},
+	},
+	"trusted-local": {
+		label: "Trusted Local",
+		description: "Generous diff fences for fast local iteration; still requires human merge.",
+		policy: {
+			lightsOut: false,
+			autoMerge: false,
+			maxFilesChanged: 40,
+			maxLinesChanged: 2000,
+			maxRejections: 3,
+			requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
+		},
+	},
+	"lights-out-safe": {
+		label: "Lights-Out Safe",
+		description: "Docker-sandboxed autonomous execution with auto-merge for small, safe diffs.",
+		policy: {
+			lightsOut: true,
+			autoMerge: true,
+			defaultSandboxForLightsOut: true,
+			maxFilesChanged: 20,
+			maxLinesChanged: 800,
+			maxRejections: 2,
+			requireHumanApprovalOn: [
+				"**/auth/**",
+				"**/billing/**",
+				"**/migrations/**",
+				"**/.github/**",
+			],
+		},
+	},
+	"remote-worker-sandboxed": {
+		label: "Remote Worker Sandboxed",
+		description: "Targets remote runners with sandboxed execution and human merge gate.",
+		policy: {
+			lightsOut: true,
+			autoMerge: false,
+			defaultSandboxForLightsOut: true,
+			maxFilesChanged: 25,
+			maxLinesChanged: 1000,
+			maxRejections: 2,
+			preferredRuntime: "remote",
+			requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
+		},
+	},
+};
+
+export interface EffectiveAutonomyPolicy {
+	preset: AutonomyPresetName | "custom";
+	policy: AutonomyPolicy;
+	summary: string;
+}
+
+export function resolveEffectiveAutonomyPolicy(
+	configPolicy?: Partial<AutonomyPolicy>,
+	overridePreset?: string,
+): EffectiveAutonomyPolicy {
+	const candidate = (overridePreset || configPolicy?.preset) as AutonomyPresetName | undefined;
+	const validPreset = candidate && candidate in AUTONOMY_PRESETS ? candidate : undefined;
+	const presetDefaults = validPreset ? AUTONOMY_PRESETS[validPreset].policy : {};
+
+	const policy: AutonomyPolicy = {
+		...DEFAULT_AUTONOMY_POLICY,
+		...presetDefaults,
+		...(overridePreset ? {} : configPolicy || {}),
+		preset: validPreset,
+	};
+
+	const parts = [
+		validPreset ? AUTONOMY_PRESETS[validPreset].label : "Custom",
+		policy.lightsOut ? "lights-out" : "supervised",
+		policy.autoMerge ? "auto-merge" : "manual-merge",
+		`≤${policy.maxFilesChanged ?? 25} files / ≤${policy.maxLinesChanged ?? 1000} lines`,
+	];
+	return {
+		preset: validPreset ?? "custom",
+		policy,
+		summary: parts.join(" · "),
+	};
+}
 
 export interface AutonomyEvaluation {
 	requiresHumanApproval: boolean;

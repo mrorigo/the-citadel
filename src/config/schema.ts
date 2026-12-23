@@ -82,6 +82,9 @@ export const ConfigSchema = z.object({
 
 	autonomy: z
 		.object({
+			preset: z
+				.enum(["strict-review", "trusted-local", "lights-out-safe", "remote-worker-sandboxed"])
+				.optional(),
 			lightsOut: z.boolean().default(false),
 			autoMerge: z.boolean().default(false),
 			requireHumanApprovalOn: z
