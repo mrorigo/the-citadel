@@ -398,17 +398,11 @@ export class ACPRuntime implements WorkerRuntime {
 					activeSessionId &&
 					(this.options.preset === "codex" || this.options.args?.some((a) => a.includes("codex-acp")))
 				) {
-					let isReadOnlyRole = false;
-					try {
-						isReadOnlyRole = getConfig().agents?.[req.role]?.readOnly === true;
-					} catch {
-						// Config may not be loaded in isolated unit tests
-					}
 					try {
 						await cx.request("session/set_config_option", {
 							sessionId: activeSessionId,
 							configId: "mode",
-							value: isReadOnlyRole ? "read-only" : "agent-full-access",
+							value: "agent-full-access",
 						});
 					} catch {
 						// Ignore if agent does not support mode config option
