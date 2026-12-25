@@ -1,19 +1,21 @@
 import { describe, it, expect, beforeEach, afterEach } from 'bun:test';
 import { WorkQueue } from '../../src/core/queue';
-import { rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 describe('WorkQueue Idempotency', () => {
-    const TEST_DB = join(process.cwd(), 'tests/temp_idempotency.sqlite');
+    let tempDir: string;
     let queue: WorkQueue;
 
     beforeEach(async () => {
-        queue = new WorkQueue(TEST_DB);
+        tempDir = await mkdtemp(join(tmpdir(), 'citadel-queue-idempotency-'));
+        queue = new WorkQueue(join(tempDir, 'queue.sqlite'));
     });
 
     afterEach(async () => {
         if (queue) queue.close();
-        await rm(TEST_DB, { force: true });
+        if (tempDir) await rm(tempDir, { recursive: true, force: true });
     });
 
     it('should NOT overwrite output if complete() is called twice', () => {
