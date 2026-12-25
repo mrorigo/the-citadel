@@ -17,6 +17,9 @@ export interface AutonomyPolicy {
 	maxFilesChanged?: number;
 	maxLinesChanged?: number;
 	maxRejections?: number;
+	maxCostUsdPerTicket?: number;
+	maxCostUsdPerMolecule?: number;
+	maxTokensPerMolecule?: number;
 	preferredRuntime?: "ai-sdk" | "acp" | "docker-sandbox" | "remote";
 }
 
@@ -228,4 +231,61 @@ export function evaluatePermissionPolicy(
 	}
 
 	return { decision: "allow" };
+}
+
+export interface BudgetFenceEvaluation {
+	exceeded: boolean;
+	metric?: "ticket_cost" | "molecule_cost" | "molecule_tokens";
+	current?: number;
+	limit?: number;
+	reason?: string;
+}
+
+export function evaluateBudgetFence(
+	usage: { ticketCostUsd: number; moleculeCostUsd: number; moleculeUsedTokens: number },
+	policy: Partial<AutonomyPolicy> = {},
+): BudgetFenceEvaluation {
+	if (
+		typeof policy.maxCostUsdPerTicket === "number" &&
+		policy.maxCostUsdPerTicket > 0 &&
+		usage.ticketCostUsd >= policy.maxCostUsdPerTicket
+	) {
+		return {
+			exceeded: true,
+			metric: "ticket_cost",
+			current: usage.ticketCostUsd,
+			limit: policy.maxCostUsdPerTicket,
+			reason: `Ticket spend ($${usage.ticketCostUsd.toFixed(4)}) reached budget cap ($${policy.maxCostUsdPerTicket.toFixed(2)})`,
+		};
+	}
+
+	if (
+		typeof policy.maxCostUsdPerMolecule === "number" &&
+		policy.maxCostUsdPerMolecule > 0 &&
+		usage.moleculeCostUsd >= policy.maxCostUsdPerMolecule
+	) {
+		return {
+			exceeded: true,
+			metric: "molecule_cost",
+			current: usage.moleculeCostUsd,
+			limit: policy.maxCostUsdPerMolecule,
+			reason: `Molecule spend ($${usage.moleculeCostUsd.toFixed(4)}) reached budget cap ($${policy.maxCostUsdPerMolecule.toFixed(2)})`,
+		};
+	}
+
+	if (
+		typeof policy.maxTokensPerMolecule === "number" &&
+		policy.maxTokensPerMolecule > 0 &&
+		usage.moleculeUsedTokens >= policy.maxTokensPerMolecule
+	) {
+		return {
+			exceeded: true,
+			metric: "molecule_tokens",
+			current: usage.moleculeUsedTokens,
+			limit: policy.maxTokensPerMolecule,
+			reason: `Molecule token usage (${usage.moleculeUsedTokens.toLocaleString()}) reached budget cap (${policy.maxTokensPerMolecule.toLocaleString()})`,
+		};
+	}
+
+	return { exceeded: false };
 }

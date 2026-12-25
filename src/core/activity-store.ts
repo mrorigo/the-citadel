@@ -13,6 +13,33 @@ export interface ActivityRecord {
 	content: string;
 }
 
+export interface RunUsageInput {
+	ticketId: string;
+	pearlId: string;
+	moleculeId?: string | null;
+	role?: string | null;
+	runtime?: string | null;
+	model?: string | null;
+	inputTokens?: number;
+	outputTokens?: number;
+	usedTokens?: number;
+	contextSize?: number;
+	costUsd?: number;
+	costEstimated?: boolean;
+	updatedAt?: number;
+}
+
+export interface UsageSummary {
+	runs: number;
+	inputTokens: number;
+	outputTokens: number;
+	usedTokens: number;
+	costUsd: number;
+	costEstimated: boolean;
+	byModel?: Record<string, { runs: number; usedTokens: number; costUsd: number }>;
+	byRole?: Record<string, { runs: number; usedTokens: number; costUsd: number }>;
+}
+
 const MAX_EVENTS_PER_PEARL = 5000;
 const COALESCE_WINDOW_MS = 15_000;
 const COALESCE_MAX_CHARS = 16_000;
@@ -73,6 +100,27 @@ export class ActivityStore {
 		this.db.run(
 			`CREATE INDEX IF NOT EXISTS idx_activity_pearl_ts ON activity_events(pearl_id, id DESC)`,
 		);
+
+		this.db.run(`
+			CREATE TABLE IF NOT EXISTS run_usage (
+				ticket_id TEXT PRIMARY KEY,
+				pearl_id TEXT NOT NULL,
+				molecule_id TEXT,
+				role TEXT,
+				runtime TEXT,
+				model TEXT,
+				input_tokens INTEGER NOT NULL DEFAULT 0,
+				output_tokens INTEGER NOT NULL DEFAULT 0,
+				used_tokens INTEGER NOT NULL DEFAULT 0,
+				context_size INTEGER NOT NULL DEFAULT 0,
+				cost_usd REAL NOT NULL DEFAULT 0,
+				cost_estimated INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL
+			)
+		`);
+
+		this.db.run(`CREATE INDEX IF NOT EXISTS idx_run_usage_pearl ON run_usage(pearl_id)`);
+		this.db.run(`CREATE INDEX IF NOT EXISTS idx_run_usage_molecule ON run_usage(molecule_id)`);
 
 		this.db.run(`
 			CREATE VIRTUAL TABLE IF NOT EXISTS activity_fts USING fts5(
@@ -264,6 +312,191 @@ export class ActivityStore {
 		this.db.query(`DELETE FROM activity_events WHERE pearl_id = $pearl_id`).run({
 			$pearl_id: pearlId,
 		});
+	}
+
+	recordRunUsage(entry: RunUsageInput): void {
+		const ts = entry.updatedAt ?? Date.now();
+		this.db
+			.query(
+				`INSERT INTO run_usage (
+					ticket_id, pearl_id, molecule_id, role, runtime, model,
+					input_tokens, output_tokens, used_tokens, context_size,
+					cost_usd, cost_estimated, updated_at
+				) VALUES (
+					$ticket_id, $pearl_id, $molecule_id, $role, $runtime, $model,
+					$input_tokens, $output_tokens, $used_tokens, $context_size,
+					$cost_usd, $cost_estimated, $updated_at
+				)
+				ON CONFLICT(ticket_id) DO UPDATE SET
+					molecule_id = COALESCE(excluded.molecule_id, run_usage.molecule_id),
+					role = COALESCE(excluded.role, run_usage.role),
+					runtime = COALESCE(excluded.runtime, run_usage.runtime),
+					model = COALESCE(excluded.model, run_usage.model),
+					input_tokens = MAX(run_usage.input_tokens, excluded.input_tokens),
+					output_tokens = MAX(run_usage.output_tokens, excluded.output_tokens),
+					used_tokens = MAX(run_usage.used_tokens, excluded.used_tokens),
+					context_size = MAX(run_usage.context_size, excluded.context_size),
+					cost_usd = MAX(run_usage.cost_usd, excluded.cost_usd),
+					cost_estimated = CASE WHEN excluded.cost_usd > run_usage.cost_usd THEN excluded.cost_estimated ELSE run_usage.cost_estimated END,
+					updated_at = excluded.updated_at`,
+			)
+			.run({
+				$ticket_id: entry.ticketId,
+				$pearl_id: entry.pearlId,
+				$molecule_id: entry.moleculeId ?? null,
+				$role: entry.role ?? null,
+				$runtime: entry.runtime ?? null,
+				$model: entry.model ?? null,
+				$input_tokens: Math.max(0, Math.round(entry.inputTokens ?? 0)),
+				$output_tokens: Math.max(0, Math.round(entry.outputTokens ?? 0)),
+				$used_tokens: Math.max(0, Math.round(entry.usedTokens ?? 0)),
+				$context_size: Math.max(0, Math.round(entry.contextSize ?? 0)),
+				$cost_usd: Math.max(0, entry.costUsd ?? 0),
+				$cost_estimated: entry.costEstimated ? 1 : 0,
+				$updated_at: ts,
+			});
+	}
+
+	private summarizeRows(
+		rows: Array<{
+			role: string | null;
+			model: string | null;
+			input_tokens: number;
+			output_tokens: number;
+			used_tokens: number;
+			cost_usd: number;
+			cost_estimated: number;
+		}>,
+		includeBreakdowns = false,
+	): UsageSummary {
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let usedTokens = 0;
+		let costUsd = 0;
+		let costEstimated = false;
+		const byModel: Record<string, { runs: number; usedTokens: number; costUsd: number }> = {};
+		const byRole: Record<string, { runs: number; usedTokens: number; costUsd: number }> = {};
+
+		for (const r of rows) {
+			const effUsed = r.used_tokens || r.input_tokens + r.output_tokens;
+			inputTokens += r.input_tokens;
+			outputTokens += r.output_tokens;
+			usedTokens += effUsed;
+			costUsd += r.cost_usd;
+			if (r.cost_estimated) costEstimated = true;
+
+			if (includeBreakdowns) {
+				const mKey = r.model || "unknown";
+				byModel[mKey] = byModel[mKey] || { runs: 0, usedTokens: 0, costUsd: 0 };
+				byModel[mKey].runs += 1;
+				byModel[mKey].usedTokens += effUsed;
+				byModel[mKey].costUsd = Number((byModel[mKey].costUsd + r.cost_usd).toFixed(6));
+
+				const rKey = r.role || "worker";
+				byRole[rKey] = byRole[rKey] || { runs: 0, usedTokens: 0, costUsd: 0 };
+				byRole[rKey].runs += 1;
+				byRole[rKey].usedTokens += effUsed;
+				byRole[rKey].costUsd = Number((byRole[rKey].costUsd + r.cost_usd).toFixed(6));
+			}
+		}
+
+		return {
+			runs: rows.length,
+			inputTokens,
+			outputTokens,
+			usedTokens,
+			costUsd: Number(costUsd.toFixed(6)),
+			costEstimated,
+			...(includeBreakdowns ? { byModel, byRole } : {}),
+		};
+	}
+
+	getUsageRollup(filter?: { pearlId?: string; moleculeId?: string }): UsageSummary {
+		type Row = {
+			role: string | null;
+			model: string | null;
+			input_tokens: number;
+			output_tokens: number;
+			used_tokens: number;
+			cost_usd: number;
+			cost_estimated: number;
+		};
+		let rows: Row[];
+		if (filter?.pearlId) {
+			rows = this.db
+				.query(
+					`SELECT role, model, input_tokens, output_tokens, used_tokens, cost_usd, cost_estimated
+					 FROM run_usage WHERE pearl_id = $pearl_id`,
+				)
+				.all({ $pearl_id: filter.pearlId }) as Row[];
+		} else if (filter?.moleculeId) {
+			rows = this.db
+				.query(
+					`SELECT role, model, input_tokens, output_tokens, used_tokens, cost_usd, cost_estimated
+					 FROM run_usage WHERE molecule_id = $molecule_id OR pearl_id = $molecule_id`,
+				)
+				.all({ $molecule_id: filter.moleculeId }) as Row[];
+		} else {
+			rows = this.db
+				.query(
+					`SELECT role, model, input_tokens, output_tokens, used_tokens, cost_usd, cost_estimated
+					 FROM run_usage`,
+				)
+				.all() as Row[];
+		}
+		return this.summarizeRows(rows, true);
+	}
+
+	getUsageGrouped(): {
+		workspace: UsageSummary;
+		byPearl: Record<string, UsageSummary>;
+		byMolecule: Record<string, UsageSummary>;
+	} {
+		type Row = {
+			pearl_id: string;
+			molecule_id: string | null;
+			role: string | null;
+			model: string | null;
+			input_tokens: number;
+			output_tokens: number;
+			used_tokens: number;
+			cost_usd: number;
+			cost_estimated: number;
+		};
+		const rows = this.db
+			.query(
+				`SELECT pearl_id, molecule_id, role, model, input_tokens, output_tokens, used_tokens, cost_usd, cost_estimated
+				 FROM run_usage`,
+			)
+			.all() as Row[];
+
+		const pearlBuckets = new Map<string, Row[]>();
+		const molBuckets = new Map<string, Row[]>();
+		for (const r of rows) {
+			const pList = pearlBuckets.get(r.pearl_id) || [];
+			pList.push(r);
+			pearlBuckets.set(r.pearl_id, pList);
+
+			const mId = r.molecule_id || r.pearl_id;
+			const mList = molBuckets.get(mId) || [];
+			mList.push(r);
+			molBuckets.set(mId, mList);
+		}
+
+		const byPearl: Record<string, UsageSummary> = {};
+		for (const [k, list] of pearlBuckets) {
+			byPearl[k] = this.summarizeRows(list, false);
+		}
+		const byMolecule: Record<string, UsageSummary> = {};
+		for (const [k, list] of molBuckets) {
+			byMolecule[k] = this.summarizeRows(list, false);
+		}
+
+		return {
+			workspace: this.summarizeRows(rows, true),
+			byPearl,
+			byMolecule,
+		};
 	}
 
 	close(): void {

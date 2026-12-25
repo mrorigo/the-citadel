@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-25
+
+### Added
+- **Worktree Integration & PR Pipeline (O1)**: Added mechanical worktree integration (`getIntegrationStatus`, `rebaseOntoBase`, `landLocal` with `ff-only`/`squash` + cleanup, `openPullRequest`), `GET /api/worktrees/:moleculeId/status`, `POST /api/worktrees/:moleculeId/integrate` (with optional post-rebase command proof re-run), `integrate_worktree` MCP tool (autonomy-fence & conflict escalation via `needs_human`), `submit_work` `pr_url` → `review` transition, and default on-demand `integrator` role in `citadel init`.
+- **Cost/Token Rollups & Budget Fences (O2)**: Added `cost-estimator` pricing table, durable `run_usage` table in `.citadel/activity.sqlite` (`recordRunUsage`, `getUsageRollup`, `getUsageGrouped`), `GET /api/metrics/cost`, per-pearl/molecule `cost` on `GET /api/pearls/:id`, `costByWorkspace` in `get_factory_status`, and optional `autonomy.maxCostUsdPerTicket` / `maxCostUsdPerMolecule` / `maxTokensPerMolecule` fences that escalate to `needs_human`.
+
 ## [0.17.0] - 2026-12-23
 
 ### Added

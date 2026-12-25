@@ -29,6 +29,41 @@ export async function handleWorkflowRoutes(
 	path: string,
 	method: string,
 ): Promise<Response | null> {
+	if (method === "GET" && path === "/api/metrics/cost") {
+		const metrics = ctx.conductor.getCostMetrics();
+		const allPearls = await ctx.pearls.getAll().catch(() => []);
+		const byGoal: Record<string, { runs: number; inputTokens: number; outputTokens: number; usedTokens: number; costUsd: number; costEstimated: boolean }> = {};
+		const goals = allPearls.filter((p) => p.type === "goal" || p.labels?.includes("goal"));
+		for (const g of goals) {
+			const children = allPearls.filter((p) => p.parent === g.id);
+			let runs = 0;
+			let inputTokens = 0;
+			let outputTokens = 0;
+			let usedTokens = 0;
+			let costUsd = 0;
+			let costEstimated = false;
+			for (const child of children) {
+				const mUsage = metrics.byMolecule[child.id] || metrics.byPearl[child.id];
+				if (!mUsage) continue;
+				runs += mUsage.runs;
+				inputTokens += mUsage.inputTokens;
+				outputTokens += mUsage.outputTokens;
+				usedTokens += mUsage.usedTokens;
+				costUsd += mUsage.costUsd;
+				if (mUsage.costEstimated) costEstimated = true;
+			}
+			byGoal[g.id] = {
+				runs,
+				inputTokens,
+				outputTokens,
+				usedTokens,
+				costUsd: Number(costUsd.toFixed(6)),
+				costEstimated,
+			};
+		}
+		return ctx.json({ ...metrics, byGoal });
+	}
+
 	if (method === "GET" && path === "/api/goals") {
 		const goals = await ctx.goalRunner.listGoals();
 		return ctx.json({ goals });

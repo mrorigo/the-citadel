@@ -604,9 +604,11 @@ export class CitadelMcpHandler {
 				? await this.deps.workspaceManager.listSummaries()
 				: [];
 			const telemetry: Record<string, unknown> = {};
+			const costByWorkspace: Record<string, unknown> = {};
 			if (this.deps.workspaceManager) {
 				for (const ctx of this.deps.workspaceManager.getAllLoaded()) {
 					telemetry[ctx.projectId] = ctx.conductor.getAllTelemetry();
+					costByWorkspace[ctx.projectId] = ctx.conductor.getCostMetrics().workspace;
 				}
 			}
 			const runners = this.deps.runnerHub ? this.deps.runnerHub.listRunners() : [];
@@ -614,6 +616,7 @@ export class CitadelMcpHandler {
 				activeWorkspaceId: this.deps.getActiveWorkspaceId?.() ?? null,
 				workspaces,
 				telemetry,
+				costByWorkspace,
 				runners: { online: runners.length, list: runners },
 			};
 		}

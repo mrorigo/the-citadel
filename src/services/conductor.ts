@@ -4,10 +4,13 @@ import { getConfig } from "../config";
 import { type CitadelConfig, isGatekeeperRole } from "../config/schema";
 import { AgentStepLimitReachedError } from "../core/agent";
 import {
+	evaluateBudgetFence,
 	evaluatePermissionPolicy,
 	resolveEffectiveAutonomyPolicy,
 	type EffectiveAutonomyPolicy,
 } from "../core/autonomy";
+import { estimateUsageCostUsd } from "../core/cost-estimator";
+import { requestHumanDecision } from "../tools/decision";
 import { getFormulaRegistry } from "../core/formula";
 import { InstructionService } from "../core/instruction";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
@@ -21,7 +24,7 @@ import {
 } from "../core/submission-evidence";
 import { getQueue, type WorkQueue } from "../core/queue";
 import { RuntimeRegistry, type RuntimeActivityState, type RuntimeMcpServerConfig, type RuntimeOverride, type RuntimeTelemetry, type RuntimeUpdateEvent } from "../runtimes";
-import type { ActivityStore } from "../core/activity-store";
+import type { ActivityStore, UsageSummary } from "../core/activity-store";
 import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
 import { DataPiper } from "./piper";
@@ -265,8 +268,9 @@ export class Conductor extends EventEmitter {
 											ticket.id,
 											role,
 											runtime.name,
-											runtimeOverride?.model,
+											runtimeOverride?.model || this.config.agents[role]?.model,
 											update,
+											pearl.parent || pearl.id,
 										);
 									},
 									onPermissionRequest: async (permReq) => {
@@ -528,6 +532,7 @@ export class Conductor extends EventEmitter {
 												runtime.name,
 												gkCfg.model,
 												update,
+												pearl.parent || pearl.id,
 											);
 										},
 									});
@@ -975,6 +980,46 @@ export class Conductor extends EventEmitter {
 				continue;
 			}
 
+			// Enforce optional budget fences before dispatching
+			const budgetDecision = (currentPearl.context?.last_decision as { option_id?: string } | undefined)?.option_id;
+			if (this.activityStore && budgetDecision !== "override_budget") {
+				const overridePreset =
+					typeof currentPearl.context?.autonomy_preset === "string"
+						? currentPearl.context.autonomy_preset
+						: undefined;
+				const effective = this.getEffectivePolicy(overridePreset);
+				const pearlUsage = this.activityStore.getUsageRollup({ pearlId: pearl.id });
+				const moleculeId = currentPearl.parent || pearl.id;
+				const moleculeUsage = this.activityStore.getUsageRollup({ moleculeId });
+				const fence = evaluateBudgetFence(
+					{
+						ticketCostUsd: pearlUsage.costUsd,
+						moleculeCostUsd: moleculeUsage.costUsd,
+						moleculeUsedTokens: moleculeUsage.usedTokens,
+					},
+					effective.policy,
+				);
+				if (fence.exceeded) {
+					logger.warn(`[Router] Budget fence exceeded for ${pearl.id}: ${fence.reason}`, {
+						pearlId: pearl.id,
+					});
+					await requestHumanDecision(
+						pearl.id,
+						{
+							question: `Budget fence reached: ${fence.reason}. Continue execution?`,
+							allow_free_text: true,
+							options: [
+								{ id: "override_budget", label: "Approve budget increase and continue", recommended: true },
+								{ id: "pause_work", label: "Keep paused to stop spend", recommended: false },
+							],
+						},
+						this.pearls,
+						(id, dec) => this.emitEvent("decision:requested", { pearlId: id, decision: dec }),
+					);
+					continue;
+				}
+			}
+
 			let targetRole =
 				currentPearl.assignee ||
 				(currentPearl.context?.role as string) ||
@@ -1134,6 +1179,40 @@ export class Conductor extends EventEmitter {
 		return next;
 	}
 
+	public getCostMetrics(): {
+		workspace: UsageSummary;
+		byPearl: Record<string, UsageSummary>;
+		byMolecule: Record<string, UsageSummary>;
+		budget: {
+			maxCostUsdPerTicket?: number;
+			maxCostUsdPerMolecule?: number;
+			maxTokensPerMolecule?: number;
+		};
+	} {
+		const empty: UsageSummary = {
+			runs: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+			usedTokens: 0,
+			costUsd: 0,
+			costEstimated: false,
+			byModel: {},
+			byRole: {},
+		};
+		const grouped = this.activityStore
+			? this.activityStore.getUsageGrouped()
+			: { workspace: empty, byPearl: {}, byMolecule: {} };
+		const effective = this.getEffectivePolicy();
+		return {
+			...grouped,
+			budget: {
+				maxCostUsdPerTicket: effective.policy.maxCostUsdPerTicket,
+				maxCostUsdPerMolecule: effective.policy.maxCostUsdPerMolecule,
+				maxTokensPerMolecule: effective.policy.maxTokensPerMolecule,
+			},
+		};
+	}
+
 	private recordRuntimeUpdate(
 		pearlId: string,
 		ticketId: string,
@@ -1141,6 +1220,7 @@ export class Conductor extends EventEmitter {
 		runtimeName: string,
 		model: string | undefined,
 		update: RuntimeUpdateEvent,
+		moleculeId?: string,
 	): void {
 		this.emitEvent("runtime:update", {
 			pearlId,
@@ -1181,6 +1261,35 @@ export class Conductor extends EventEmitter {
 			}
 		}
 
+		let enrichedUsage = update.usage;
+		if (update.usage) {
+			const est = estimateUsageCostUsd(update.usage, model, runtimeName);
+			enrichedUsage = {
+				...update.usage,
+				costUsd: est.costUsd > 0 ? est.costUsd : update.usage.costUsd,
+			};
+			if (this.activityStore) {
+				try {
+					this.activityStore.recordRunUsage({
+						ticketId,
+						pearlId,
+						moleculeId: moleculeId || pearlId,
+						role,
+						runtime: runtimeName,
+						model: model || null,
+						inputTokens: update.usage.inputTokens,
+						outputTokens: update.usage.outputTokens,
+						usedTokens: update.usage.usedTokens,
+						contextSize: update.usage.contextSize,
+						costUsd: est.costUsd,
+						costEstimated: est.estimated,
+					});
+				} catch (err) {
+					logger.warn(`[ActivityStore] Failed to persist run usage for ${pearlId}: ${String(err)}`);
+				}
+			}
+		}
+
 		if (
 			update.kind === "tool_call" &&
 			update.toolName &&
@@ -1193,7 +1302,7 @@ export class Conductor extends EventEmitter {
 		const prev = this.telemetry.get(pearlId);
 		const nextState: RuntimeActivityState = update.activityState ?? "working";
 		const stateChanged = !prev || prev.state !== nextState;
-		const usageChanged = Boolean(update.usage);
+		const usageChanged = Boolean(enrichedUsage);
 		const toolChanged = Boolean(update.toolName && update.toolName !== prev?.lastTool);
 		if (stateChanged || usageChanged || toolChanged) {
 			this.updateTelemetry(pearlId, {
@@ -1202,7 +1311,7 @@ export class Conductor extends EventEmitter {
 				runtime: runtimeName,
 				model,
 				lastTool: update.toolName,
-				usage: update.usage,
+				usage: enrichedUsage,
 			});
 		}
 	}

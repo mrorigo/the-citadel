@@ -167,7 +167,20 @@ async function handlePearlReadWriteRoutes(
 				? pearl.context.autonomy_preset
 				: undefined;
 		const effectivePolicy = ctx.conductor.getEffectivePolicy(overridePreset);
-		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry, effectivePolicy });
+		const store = ctx.conductor.getActivityStore();
+		const moleculeId = pearl.parent || pearl.id;
+		const cost = store
+			? {
+					pearl: store.getUsageRollup({ pearlId: id }),
+					molecule: store.getUsageRollup({ moleculeId }),
+					budget: {
+						maxCostUsdPerTicket: effectivePolicy.policy.maxCostUsdPerTicket,
+						maxCostUsdPerMolecule: effectivePolicy.policy.maxCostUsdPerMolecule,
+						maxTokensPerMolecule: effectivePolicy.policy.maxTokensPerMolecule,
+					},
+				}
+			: undefined;
+		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry, effectivePolicy, cost });
 	}
 
 	return null;
