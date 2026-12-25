@@ -206,8 +206,23 @@ export class WorkQueue {
 	/**
 	 * Signal that the worker is still alive
 	 */
-	heartbeat(ticketId: string, leaseMs: number = DEFAULT_LEASE_MS): void {
+	heartbeat(
+		ticketId: string,
+		leaseMs: number = DEFAULT_LEASE_MS,
+		assigneeId?: string,
+	): void {
 		const now = Date.now();
+		if (assigneeId) {
+			this.db.run(
+				`
+        UPDATE tickets 
+        SET heartbeat_at = ?, lease_expires_at = ?
+        WHERE id = ? AND status = 'processing' AND assignee_id = ?
+    `,
+				[now, now + leaseMs, ticketId, assigneeId],
+			);
+			return;
+		}
 		this.db.run(
 			`
         UPDATE tickets 
@@ -268,7 +283,9 @@ export class WorkQueue {
 			this.db.run(
 				`
         UPDATE tickets
-        SET status = 'queued', next_attempt_at = NULL, wake_at = NULL, blocked_reason = NULL
+        SET status = 'queued', assignee_id = NULL, started_at = NULL,
+            heartbeat_at = NULL, lease_expires_at = NULL,
+            next_attempt_at = NULL, wake_at = NULL, blocked_reason = NULL
         WHERE id = ?
       `,
 				[latest.id],
@@ -317,12 +334,26 @@ export class WorkQueue {
 	}
 
 	/**
-	 * Mark ticket as complete with optional output
+	 * Cancel any active (queued/processing) tickets for a pearl (e.g., on human escalation).
 	 */
+	cancelActiveTickets(pearlId: string, reason?: string): number {
+		const now = Date.now();
+		const res = this.db.run(
+			`
+        UPDATE tickets
+        SET status = 'failed', assignee_id = NULL, lease_expires_at = NULL,
+            completed_at = ?, blocked_reason = ?
+        WHERE pearl_id = ? AND status IN ('queued', 'processing')
+      `,
+			[now, reason ?? null, pearlId],
+		) as { changes: number };
+		return res.changes;
+	}
+
 	/**
 	 * Mark ticket as complete with optional output
 	 */
-	complete(ticketId: string, output?: unknown): void {
+	complete(ticketId: string, output?: unknown, assigneeId?: string): void {
 		logger.info(`[Queue] Completing ticket ${ticketId}`);
 
 		const now = Date.now();
@@ -330,24 +361,42 @@ export class WorkQueue {
 
 		if (output !== undefined && output !== null) {
 			const outputJson = JSON.stringify(output);
-			result = this.db.run(
-				`
+			result = assigneeId
+				? (this.db.run(
+						`
             UPDATE tickets 
-            SET status = 'completed', completed_at = ?, output = ? 
+            SET status = 'completed', completed_at = ?, lease_expires_at = NULL, output = ? 
+            WHERE id = ? AND status = 'processing' AND assignee_id = ?
+        `,
+						[now, outputJson, ticketId, assigneeId],
+					) as { changes: number })
+				: (this.db.run(
+						`
+            UPDATE tickets 
+            SET status = 'completed', completed_at = ?, lease_expires_at = NULL, output = ? 
             WHERE id = ? AND status = 'processing'
         `,
-				[now, outputJson, ticketId],
-			) as { changes: number };
+						[now, outputJson, ticketId],
+					) as { changes: number });
 		} else {
 			// Preserve existing output
-			result = this.db.run(
-				`
+			result = assigneeId
+				? (this.db.run(
+						`
             UPDATE tickets 
-            SET status = 'completed', completed_at = ?
+            SET status = 'completed', completed_at = ?, lease_expires_at = NULL
+            WHERE id = ? AND status = 'processing' AND assignee_id = ?
+        `,
+						[now, ticketId, assigneeId],
+					) as { changes: number })
+				: (this.db.run(
+						`
+            UPDATE tickets 
+            SET status = 'completed', completed_at = ?, lease_expires_at = NULL
             WHERE id = ? AND status = 'processing'
         `,
-				[now, ticketId],
-			) as { changes: number };
+						[now, ticketId],
+					) as { changes: number });
 		}
 
 		if (result.changes === 0) {
@@ -396,36 +445,59 @@ export class WorkQueue {
 		ticketId: string,
 		permanent: boolean = false,
 		maxRetries: number = 10,
+		assigneeId?: string,
 	): void {
+		const now = Date.now();
 		if (permanent) {
-			this.db.run(
-				`
+			if (assigneeId) {
+				this.db.run(
+					`
             UPDATE tickets 
-            SET status = 'failed' 
+            SET status = 'failed', assignee_id = NULL, lease_expires_at = NULL, completed_at = ?
+            WHERE id = ? AND status = 'processing' AND assignee_id = ?
+        `,
+					[now, ticketId, assigneeId],
+				);
+			} else {
+				this.db.run(
+					`
+            UPDATE tickets 
+            SET status = 'failed', assignee_id = NULL, lease_expires_at = NULL, completed_at = ?
             WHERE id = ? AND status = 'processing'
         `,
-				[ticketId],
-			);
+					[now, ticketId],
+				);
+			}
 		} else {
 			// Re-queue with incremented retry count AND next_attempt_at
-			const now = Date.now();
 			const current = this.db
 				.query(`SELECT retry_count FROM tickets WHERE id = ?`)
-				.get(ticketId) as { retry_count: number };
+				.get(ticketId) as { retry_count: number } | null;
 			const nextRetry = (current?.retry_count || 0) + 1;
 
 			if (nextRetry > maxRetries) {
 				logger.warn(
 					`[Queue] Ticket ${ticketId} exceeded max retries (${maxRetries}). Failing permanently.`,
 				);
-				this.db.run(
-					`
+				if (assigneeId) {
+					this.db.run(
+						`
                     UPDATE tickets 
-                    SET status = 'failed' 
+                    SET status = 'failed', assignee_id = NULL, lease_expires_at = NULL, completed_at = ?
+                    WHERE id = ? AND status = 'processing' AND assignee_id = ?
+                `,
+						[now, ticketId, assigneeId],
+					);
+				} else {
+					this.db.run(
+						`
+                    UPDATE tickets 
+                    SET status = 'failed', assignee_id = NULL, lease_expires_at = NULL, completed_at = ?
                     WHERE id = ? AND status = 'processing'
                 `,
-					[ticketId],
-				);
+						[now, ticketId],
+					);
+				}
 				return;
 			}
 
@@ -434,54 +506,64 @@ export class WorkQueue {
 
 			logger.info(`[Queue] Failing ticket ${ticketId} (retry ${nextRetry}/${maxRetries}, next attempt at ${new Date(nextAttempt).toISOString()})`);
 
-			this.db.run(
-				`
+			if (assigneeId) {
+				this.db.run(
+					`
             UPDATE tickets 
             SET status = 'queued', assignee_id = NULL, started_at = NULL, heartbeat_at = NULL, 
-                retry_count = ?, next_attempt_at = ?
+                lease_expires_at = NULL, retry_count = ?, next_attempt_at = ?
+            WHERE id = ? AND status = 'processing' AND assignee_id = ?
+        `,
+					[nextRetry, nextAttempt, ticketId, assigneeId],
+				);
+			} else {
+				this.db.run(
+					`
+            UPDATE tickets 
+            SET status = 'queued', assignee_id = NULL, started_at = NULL, heartbeat_at = NULL, 
+                lease_expires_at = NULL, retry_count = ?, next_attempt_at = ?
             WHERE id = ? AND status = 'processing'
         `,
-				[nextRetry, nextAttempt, ticketId],
-			);
+					[nextRetry, nextAttempt, ticketId],
+				);
+			}
 		}
 	}
 
 	/**
-	 * Find stalled tickets and release them
+	 * Find stalled tickets and release them atomically
 	 */
 	releaseStalled(timeoutMs: number): number {
-		const cutoff = Date.now() - timeoutMs;
-		const stalled = this.db
-			.query(`
-        SELECT id FROM tickets 
-        WHERE status = 'processing' AND heartbeat_at < ?
+		const tx = this.db.transaction(() => {
+			const now = Date.now();
+			const cutoff = now - timeoutMs;
+			const stalled = this.db
+				.query(`
+        SELECT id, retry_count FROM tickets 
+        WHERE status = 'processing' AND heartbeat_at IS NOT NULL AND heartbeat_at < ?
     `)
-			.all(cutoff) as { id: string }[];
+				.all(cutoff) as Array<{ id: string; retry_count: number }>;
 
-		if (stalled.length === 0) return 0;
+			if (stalled.length === 0) return 0;
 
-		const releaseStmt = this.db.prepare(`
+			const releaseStmt = this.db.prepare(`
         UPDATE tickets 
         SET status = 'queued', assignee_id = NULL, started_at = NULL, heartbeat_at = NULL, 
-            retry_count = retry_count + 1, next_attempt_at = ?
-        WHERE id = ?
+            lease_expires_at = NULL, retry_count = retry_count + 1, next_attempt_at = ?
+        WHERE id = ? AND status = 'processing'
     `);
 
-		const transaction = this.db.transaction(() => {
-			const now = Date.now();
+			let released = 0;
 			for (const ticket of stalled) {
-				// For stalled, we might want a simpler backoff or use count
-				const t = this.db
-					.query(`SELECT retry_count FROM tickets WHERE id = ?`)
-					.get(ticket.id) as { retry_count: number };
-				const nextRetry = (t?.retry_count || 0) + 1;
+				const nextRetry = (ticket.retry_count || 0) + 1;
 				const nextAttempt = now + Math.min(1000 * 2 ** nextRetry, 300000);
-				releaseStmt.run(nextAttempt, ticket.id);
+				const res = releaseStmt.run(nextAttempt, ticket.id) as { changes: number };
+				released += res.changes;
 			}
+			return released;
 		});
 
-		transaction();
-		return stalled.length;
+		return tx();
 	}
 
 	/**
@@ -492,6 +574,8 @@ export class WorkQueue {
 			.query(`
             SELECT * FROM tickets 
             WHERE pearl_id = ? AND status IN ('queued', 'processing')
+            ORDER BY created_at DESC
+            LIMIT 1
         `)
 			.get(pearlId) as Ticket | null;
 	}

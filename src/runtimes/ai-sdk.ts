@@ -35,7 +35,7 @@ export class AISDKRuntime implements WorkerRuntime {
 			});
 
 			const finalPearl = await this.pearls.get(req.pearl.id);
-			if (finalPearl.status === "needs_human" || finalPearl.labels?.includes("needs_human")) {
+			if (finalPearl.status === "needs_human") {
 				return {
 					status: "needs_human",
 					sessionId,

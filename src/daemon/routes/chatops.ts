@@ -27,6 +27,14 @@ export async function resolveInboundDecision(
 			return { ok: false, message: `No pending decision on ${reply.pearlId}` };
 		}
 
+		const pendingMeta = pending as {
+			id: string;
+			question: string;
+			source?: string;
+			options?: Array<{ id: string; label: string }>;
+		};
+		const isStuckDecision = pendingMeta.source === "stuck_sweeper";
+
 		const resolution = {
 			option_id: reply.optionId,
 			free_text: reply.freeText,
@@ -37,11 +45,25 @@ export async function resolveInboundDecision(
 
 		const existing = Array.isArray(ctxObj.decisions) ? ctxObj.decisions : [];
 		ctxObj.decisions = [...existing, resolution];
+		ctxObj.last_decision = resolution;
 		delete ctxObj.pending_decision;
+		if (isStuckDecision) {
+			ctxObj.stale_recoveries = 0;
+			ctxObj.stuck_reason = reply.optionId === "abort" ? "aborted_by_human" : null;
+		}
+
+		const nextStatus =
+			isStuckDecision && reply.optionId === "abort" ? "needs_human" : "open";
+		const removeLabels =
+			nextStatus === "needs_human"
+				? ["hitl", "hitl:decision", "escalation"]
+				: ["hitl", "hitl:decision", "escalation", "needs_human"];
 
 		const updated = await pearls.update(reply.pearlId, {
-			status: "in_progress",
+			status: nextStatus,
 			context: ctxObj,
+			// @ts-expect-error remove_labels is supported by PearlsClient.update
+			remove_labels: removeLabels,
 		});
 
 		const summary = reply.optionId

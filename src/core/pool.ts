@@ -14,6 +14,7 @@ export class WorkerPool extends EventEmitter {
 	public size: number;
 	private factory: (id: string) => PoolItem;
 	private running = false;
+	private workerSeq = 0;
 
 	private isWorkerBusy(worker: PoolItem): boolean {
 		return worker.isBusy ? worker.isBusy() : this.busyWorkers.has(worker);
@@ -71,7 +72,7 @@ export class WorkerPool extends EventEmitter {
 	}
 
 	private addWorker() {
-		const id = `${this.role}-${this.workers.length + 1}-${Date.now().toString(36)}`;
+		const id = `${this.role}-${++this.workerSeq}-${Date.now().toString(36)}`;
 		const worker = this.factory(id);
 		this.workers.push(worker);
 
@@ -102,18 +103,28 @@ export class WorkerPool extends EventEmitter {
 	}
 
 	async acquire(): Promise<PoolItem> {
-		// Simple FIFO / Wait strategy
-		const worker = this.workers.find((w) => !this.busyWorkers.has(w));
+		// Simple FIFO / Wait strategy using unified busy check
+		const worker = this.workers.find((w) => !this.isWorkerBusy(w));
 		if (worker) {
 			this.busyWorkers.add(worker);
 			return worker;
 		}
+		if (this.workers.length === 0) {
+			throw new Error(`[WorkerPool:${this.role}] Cannot acquire from empty pool`);
+		}
 
 		// Wait for worker
-		return new Promise((resolve) => {
-			this.once("worker_released", () => {
-				this.acquire().then(resolve);
-			});
+		return new Promise((resolve, reject) => {
+			const onReleased = () => {
+				this.off("stopped", onStopped);
+				this.acquire().then(resolve, reject);
+			};
+			const onStopped = () => {
+				this.off("worker_released", onReleased);
+				reject(new Error(`[WorkerPool:${this.role}] Pool stopped while waiting for worker`));
+			};
+			this.once("worker_released", onReleased);
+			this.once("stopped", onStopped);
 		});
 	}
 
@@ -124,6 +135,7 @@ export class WorkerPool extends EventEmitter {
 
 	// Add start method required by Conductor
 	start() {
+		if (this.running) return;
 		this.running = true;
 		for (const worker of this.workers) {
 			if (worker && typeof worker.start === "function") {

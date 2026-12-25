@@ -4,6 +4,8 @@ import { logger } from "../core/logger";
 import { getQueue } from "../core/queue";
 import { getGlobalSingleton } from "../core/registry";
 
+const UNRESOLVED = Symbol("UNRESOLVED");
+
 export class DataPiper {
 	private pearls: PearlsClient;
 
@@ -83,7 +85,8 @@ export class DataPiper {
 			const stepId = fullMatch[1];
 			const path = fullMatch[2];
 			if (stepId) {
-				return await this.fetchValue(pearl, stepId, path);
+				const value = await this.fetchValue(pearl, stepId, path);
+				return value === UNRESOLVED ? template : value;
 			}
 		}
 
@@ -127,7 +130,7 @@ export class DataPiper {
 			logger.warn(
 				`[Piper] Could not find dependency for step '${targetStepId}' in pearl ${currentPearl.id}`,
 			);
-			return `{{steps.${targetStepId}.output...}}`; // Unresolved
+			return UNRESOLVED;
 		}
 
 		const queue = getQueue();
@@ -143,7 +146,10 @@ export class DataPiper {
 			output = await queue.getOutput(dependencyId);
 		}
 
-		if (!output) return null;
+		// Do not erase the template if the dependency hasn't completed yet
+		if (!output) {
+			return targetPearl.status === "done" ? null : UNRESOLVED;
+		}
 
 		if (!outputKey) return output;
 

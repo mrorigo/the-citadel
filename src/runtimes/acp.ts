@@ -448,7 +448,18 @@ export class ACPRuntime implements WorkerRuntime {
 					if (activeSessionId) {
 						void cx.notify("session/cancel", { sessionId: activeSessionId }).catch(() => {});
 					}
+					if (child && child.exitCode === null && !child.killed) {
+						child.kill("SIGTERM");
+					}
 				};
+				if (signal?.aborted) {
+					onAbort();
+					return {
+						status: "failed" as const,
+						sessionId: activeSessionId,
+						error: "Execution aborted before prompt",
+					};
+				}
 				signal?.addEventListener("abort", onAbort, { once: true });
 
 				try {
@@ -475,7 +486,7 @@ export class ACPRuntime implements WorkerRuntime {
 				stderr: stderrBuf.slice(-1000),
 			});
 			return {
-				status: needsHumanTriggered ? "needs_human" : "failed",
+				status: "failed",
 				sessionId: activeSessionId,
 				error: stderrBuf ? `${message}\n${stderrBuf.slice(-500)}` : message,
 			};
@@ -488,8 +499,19 @@ export class ACPRuntime implements WorkerRuntime {
 				} catch {
 					// ignore stream cleanup errors
 				}
-				if (!child.killed) {
+				if (child.exitCode === null && !child.killed) {
 					child.kill("SIGTERM");
+					const proc = child;
+					const killTimer = setTimeout(() => {
+						if (proc.exitCode === null) {
+							try {
+								proc.kill("SIGKILL");
+							} catch {
+								// ignore
+							}
+						}
+					}, 2000);
+					killTimer.unref();
 				}
 				child.unref();
 			}

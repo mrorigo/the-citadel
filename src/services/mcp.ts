@@ -19,12 +19,28 @@ export interface MCPTool {
 export class MCPService {
 	private clients: Map<string, Client> = new Map();
 	private tools: Map<string, MCPTool[]> = new Map(); // serverName -> tools
+	private initPromise: Promise<void> | null = null;
+	private generation = 0;
 
 	async initialize(): Promise<void> {
+		if (this.initPromise) return this.initPromise;
+		const gen = ++this.generation;
+		this.initPromise = this.doInitialize(gen).finally(() => {
+			if (this.generation === gen) {
+				this.initPromise = null;
+			}
+		});
+		return this.initPromise;
+	}
+
+	private async doInitialize(gen: number): Promise<void> {
 		const config = getConfig();
 		if (!config.mcpServers) return;
 
 		for (const [name, serverConfig] of Object.entries(config.mcpServers)) {
+			if (this.generation !== gen) return;
+			if (this.clients.has(name)) continue;
+			let client: Client | null = null;
 			try {
 				logger.info(`[MCP] Connecting to server: ${name}...`);
 				let transport: Transport;
@@ -53,7 +69,7 @@ export class MCPService {
 					throw new Error(`Server ${name} has neither url nor command`);
 				}
 
-				const client = new Client(
+				client = new Client(
 					{ name: "the-citadel", version: "1.0.0" },
 					{ capabilities: { roots: { listChanged: true } } },
 				);
@@ -71,10 +87,14 @@ export class MCPService {
 				});
 
 				await client.connect(transport);
-				this.clients.set(name, client);
 
-				// Discover tools
+				// Discover tools before registering so failed listTools() never leaks a half-connected client
 				const toolsResult = await client.listTools();
+				if (this.generation !== gen) {
+					await client.close().catch(() => {});
+					return;
+				}
+				this.clients.set(name, client);
 				this.tools.set(
 					name,
 					toolsResult.tools.map((t) => ({
@@ -87,6 +107,9 @@ export class MCPService {
 					`[MCP] Connected to ${name}, discovered ${toolsResult.tools.length} tools`,
 				);
 			} catch (error) {
+				if (client) {
+					await client.close().catch(() => {});
+				}
 				logger.error(`[MCP] Failed to connect to server ${name}:`, error);
 			}
 		}
@@ -175,6 +198,8 @@ export class MCPService {
 	}
 
 	async shutdown(): Promise<void> {
+		this.generation++;
+		this.initPromise = null;
 		for (const [name, client] of this.clients) {
 			try {
 				await client.close();

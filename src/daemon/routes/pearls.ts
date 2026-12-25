@@ -235,6 +235,10 @@ async function handlePearlActionRoutes(
 
 		const nextStatus =
 			isStuckDecision && body.optionId === "abort" ? "needs_human" : "open";
+		const removeLabels =
+			nextStatus === "needs_human"
+				? ["hitl", "hitl:decision", "escalation"]
+				: ["hitl", "hitl:decision", "escalation", "needs_human"];
 
 		const updated = await ctx.pearls.update(id, {
 			status: nextStatus,
@@ -243,10 +247,15 @@ async function handlePearlActionRoutes(
 				pending_decision: null,
 				last_decision: resolution,
 				decisions: history,
-				...(isStuckDecision ? { stale_recoveries: 0, stuck_reason: null } : {}),
+				...(isStuckDecision
+					? {
+							stale_recoveries: 0,
+							stuck_reason: body.optionId === "abort" ? "aborted_by_human" : null,
+						}
+					: {}),
 			},
 			// @ts-expect-error remove_labels is supported by PearlsClient.update
-			remove_labels: ["hitl", "escalation", "needs_human"],
+			remove_labels: removeLabels,
 		});
 		await ctx.pearls.addComment(
 			id,
@@ -451,15 +460,9 @@ async function handlePearlActionRoutes(
 		].filter(Boolean);
 		const handoverRecap = recapParts.join("\n\n") || "Fresh session handover requested.";
 
-		ctx.queue.clearSession(id);
 		const targetRole = body.role?.trim() || current.assignee || "worker";
-		const ticket = body.role?.trim()
-			? ctx.queue.reassign(id, targetRole, "handover")
-			: ctx.queue.requeue(id, "handover");
-		if (!ticket) {
-			ctx.queue.enqueue(id, current.priority, targetRole);
-		}
 
+		// Persist handover_recap BEFORE requeuing/enqueuing so the next worker always sees it
 		const updated = await ctx.pearls.update(id, {
 			status: "open",
 			assignee: targetRole,
@@ -468,6 +471,14 @@ async function handlePearlActionRoutes(
 				handover_recap: handoverRecap,
 			},
 		});
+
+		ctx.queue.clearSession(id);
+		const ticket = body.role?.trim()
+			? ctx.queue.reassign(id, targetRole, "handover")
+			: ctx.queue.requeue(id, "handover");
+		if (!ticket) {
+			ctx.queue.enqueue(id, current.priority, targetRole);
+		}
 		await ctx.pearls.addComment(
 			id,
 			`Session handover prepared for role "${targetRole}" (previous session cleared; fresh session will receive recap).`,

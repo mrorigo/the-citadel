@@ -126,6 +126,21 @@ export class TelegramAdapter implements ChatOpsAdapter {
 		this.pollAbort = null;
 	}
 
+	private sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return Promise.resolve();
+		return new Promise((resolve) => {
+			const timer = setTimeout(() => {
+				signal.removeEventListener("abort", onAbort);
+				resolve();
+			}, ms);
+			const onAbort = () => {
+				clearTimeout(timer);
+				resolve();
+			};
+			signal.addEventListener("abort", onAbort, { once: true });
+		});
+	}
+
 	private async pollLoop(onReply: DecisionReplyHandler, signal: AbortSignal): Promise<void> {
 		while (!signal.aborted) {
 			try {
@@ -133,17 +148,21 @@ export class TelegramAdapter implements ChatOpsAdapter {
 					`${this.apiUrl("getUpdates")}?timeout=25&offset=${this.offset}`,
 					{ signal },
 				);
-				const data = (await res.json()) as { ok: boolean; result?: any[] };
+				const data = (await res.json()) as { ok: boolean; result?: any[]; description?: string };
 				if (data.ok && Array.isArray(data.result)) {
 					for (const upd of data.result) {
+						if (signal.aborted) break;
 						this.offset = Math.max(this.offset, Number(upd.update_id || 0) + 1);
 						await this.handleUpdate(upd, onReply);
 					}
+				} else if (!data.ok) {
+					logger.warn(`[ChatOps:telegram] getUpdates returned ok=false: ${data.description || "unknown"}`);
+					await this.sleepAbortable(3000, signal);
 				}
 			} catch (err) {
 				if (signal.aborted) break;
 				logger.warn(`[ChatOps:telegram] poll error: ${String(err)}`);
-				await new Promise((r) => setTimeout(r, 3000));
+				await this.sleepAbortable(3000, signal);
 			}
 		}
 	}
@@ -222,6 +241,8 @@ export class SlackAdapter implements ChatOpsAdapter {
 	readonly name = "slack";
 	private ws: WebSocket | null = null;
 	private stopped = false;
+	private connecting = false;
+	private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
 	constructor(
 		private opts: {
@@ -270,14 +291,21 @@ export class SlackAdapter implements ChatOpsAdapter {
 	}
 
 	async start(onReply: DecisionReplyHandler): Promise<void> {
-		if (!this.opts.appToken) return;
+		if (!this.opts.appToken || this.connecting || this.ws) return;
 		this.stopped = false;
+		this.connecting = true;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
 		try {
 			const res = await fetch("https://slack.com/api/apps.connections.open", {
 				method: "POST",
 				headers: { Authorization: `Bearer ${this.opts.appToken}` },
 			});
+			if (this.stopped) return;
 			const data = (await res.json()) as { ok: boolean; url?: string; error?: string };
+			if (this.stopped) return;
 			if (!data.ok || !data.url) {
 				logger.warn(`[ChatOps:slack] Socket Mode open failed: ${data.error}`);
 				return;
@@ -285,6 +313,7 @@ export class SlackAdapter implements ChatOpsAdapter {
 			const ws = new WebSocket(data.url);
 			this.ws = ws;
 			ws.onmessage = async (event) => {
+				if (this.ws !== ws || this.stopped) return;
 				try {
 					const msg = JSON.parse(String(event.data)) as {
 						envelope_id?: string;
@@ -314,18 +343,31 @@ export class SlackAdapter implements ChatOpsAdapter {
 				}
 			};
 			ws.onclose = () => {
+				if (this.ws !== ws) return;
+				this.ws = null;
 				if (!this.stopped) {
-					setTimeout(() => void this.start(onReply), 5000);
+					if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+					this.reconnectTimer = setTimeout(() => {
+						this.reconnectTimer = null;
+						if (!this.stopped) void this.start(onReply);
+					}, 5000);
 				}
 			};
 		} catch (err) {
 			logger.warn(`[ChatOps:slack] Socket Mode error: ${String(err)}`);
+		} finally {
+			this.connecting = false;
 		}
 	}
 
 	stop(): void {
 		this.stopped = true;
-		this.ws?.close();
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		const prev = this.ws;
 		this.ws = null;
+		prev?.close();
 	}
 }

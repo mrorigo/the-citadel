@@ -139,6 +139,7 @@ export class PearlsClient {
         "create",
         "update",
         "close",
+        "delete",
         "link",
         "unlink",
         "comments",
@@ -595,8 +596,13 @@ export class PearlsClient {
             args.push("--description", changes.description);
         }
 
+        const managedStatusLabels = new Set(["verify", "review", "needs_human"]);
         if (changes.labels) {
             for (const label of changes.labels) {
+                // Never re-add a managed status label that contradicts changes.status
+                if (changes.status && managedStatusLabels.has(label) && label !== changes.status) {
+                    continue;
+                }
                 args.push("--add-label", label);
             }
         }
@@ -609,14 +615,14 @@ export class PearlsClient {
             }
         }
 
-        args.push("--format", "json");
-        const output = await this.runCommand(args);
-
-        // Update meta fields
+        // Write acceptance_test before closing so a done pearl always has acceptance_test
         if (changes.acceptance_test) {
             const valStr = JSON.stringify(changes.acceptance_test);
             await this.runCommand(["meta", "set", id, "acceptance_test", valStr, "--format", "json"]);
         }
+
+        args.push("--format", "json");
+        const output = await this.runCommand(args);
 
         if (changes.type) {
             const valStr = JSON.stringify(changes.type);

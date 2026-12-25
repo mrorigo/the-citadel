@@ -27,13 +27,13 @@ export function classifyPearlHealth(
 	now: number,
 	staleHeartbeatMs: number,
 ): PearlHealthKind {
-	if (pearl.status === "needs_human" && pearl.context?.pending_decision) {
-		return "waiting-decision";
+	if (pearl.status === "needs_human") {
+		return pearl.context?.pending_decision ? "waiting-decision" : "healthy";
 	}
-	if (pearl.status === "review" && pearl.context?.pr_url) {
-		return "waiting-ci";
+	if (pearl.status === "review") {
+		return pearl.context?.pr_url || pearl.metadata?.pr_url ? "waiting-ci" : "healthy";
 	}
-	if (pearl.status === "done") {
+	if (pearl.status === "done" || pearl.status === "verify") {
 		return "healthy";
 	}
 
@@ -110,7 +110,12 @@ export class StuckWorkSweeper {
 						blockedReason: reason,
 					});
 				}
-				const updated = await this.pearls.update(pearl.id, {
+				// Cancel any stale processing/queued tickets so they cannot later overwrite needs_human
+			if (typeof this.queue.cancelActiveTickets === "function") {
+				this.queue.cancelActiveTickets(pearl.id, health);
+			}
+
+			const updated = await this.pearls.update(pearl.id, {
 					status: "open",
 					context: { ...existingCtx, stale_recoveries: recoveries + 1 },
 				});
@@ -154,6 +159,11 @@ export class StuckWorkSweeper {
 				],
 				created_at: new Date(now).toISOString(),
 			};
+
+			// Cancel any stale processing/queued tickets so they cannot later overwrite needs_human
+			if (typeof this.queue.cancelActiveTickets === "function") {
+				this.queue.cancelActiveTickets(pearl.id, health);
+			}
 
 			const updated = await this.pearls.update(pearl.id, {
 				status: "needs_human",

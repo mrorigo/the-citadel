@@ -210,11 +210,11 @@ export class RunnerHub {
 		} else if (type === "runner:heartbeat") {
 			this.handleHeartbeat(ws, msg);
 		} else if (type === "job:update") {
-			this.handleJobUpdate(msg);
+			this.handleJobUpdate(ws, msg);
 		} else if (type === "job:permission_request") {
 			void this.handlePermissionRequest(ws, msg);
 		} else if (type === "job:result") {
-			this.handleJobResult(msg);
+			this.handleJobResult(ws, msg);
 		}
 	}
 
@@ -253,10 +253,12 @@ export class RunnerHub {
 			lastHeartbeat: nowIso,
 		};
 
-		// Replace any stale connection with the same runnerId
+		// Replace any stale connection with the same runnerId — fail its in-flight jobs FIRST
 		const existing = this.runners.get(runnerId);
 		if (existing && existing.ws !== ws) {
+			this.failJobsForRunner(runnerId, `Remote runner "${runnerId}" superseded by a new connection`);
 			this.socketToRunnerId.delete(existing.ws);
+			this.socketToToken.delete(existing.ws);
 			try {
 				existing.ws.close(4002, "Superseded by new connection");
 			} catch {
@@ -280,8 +282,15 @@ export class RunnerHub {
 
 		conn.lastHeartbeatMs = Date.now();
 		conn.info.lastHeartbeat = new Date().toISOString();
+		// Keep hub authoritative for activeJobs to prevent heartbeat races from over-dispatching
+		let hubActiveCount = 0;
+		for (const job of this.activeJobs.values()) {
+			if (job.runnerId === runnerId) hubActiveCount++;
+		}
 		if (typeof msg.activeJobs === "number") {
-			conn.info.activeJobs = Math.max(0, Math.floor(msg.activeJobs));
+			conn.info.activeJobs = Math.max(hubActiveCount, Math.max(0, Math.floor(msg.activeJobs)));
+		} else {
+			conn.info.activeJobs = hubActiveCount;
 		}
 		if (Array.isArray(msg.loadAvg)) {
 			conn.info.loadAvg = msg.loadAvg.map(Number);
@@ -296,18 +305,22 @@ export class RunnerHub {
 		});
 	}
 
-	private handleJobUpdate(msg: Record<string, unknown>): void {
+	private handleJobUpdate(ws: RunnerSocket, msg: Record<string, unknown>): void {
+		const senderRunnerId = this.socketToRunnerId.get(ws);
 		const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
 		const job = this.activeJobs.get(jobId);
-		if (!job || !msg.update || typeof msg.update !== "object") return;
+		if (!job || !senderRunnerId || job.runnerId !== senderRunnerId) return;
+		if (!msg.update || typeof msg.update !== "object") return;
 		job.onUpdate?.(msg.update as RuntimeUpdateEvent);
 	}
 
 	private async handlePermissionRequest(ws: RunnerSocket, msg: Record<string, unknown>): Promise<void> {
+		const senderRunnerId = this.socketToRunnerId.get(ws);
 		const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
 		const requestId = typeof msg.requestId === "string" ? msg.requestId : "";
 		const job = this.activeJobs.get(jobId);
-		if (!job || !requestId || !msg.request || typeof msg.request !== "object") return;
+		if (!job || !senderRunnerId || job.runnerId !== senderRunnerId) return;
+		if (!requestId || !msg.request || typeof msg.request !== "object") return;
 
 		let decision: { decision: "allow" | "deny" | "needs_human"; optionId?: string } = {
 			decision: "deny",
@@ -319,6 +332,9 @@ export class RunnerHub {
 				logger.warn(`[RunnerHub] Permission handler failed for job ${jobId}: ${String(err)}`);
 			}
 		}
+		if (!this.activeJobs.has(jobId) || this.socketToRunnerId.get(ws) !== senderRunnerId) {
+			return;
+		}
 		try {
 			ws.send(JSON.stringify({ type: "job:permission_response", jobId, requestId, decision }));
 		} catch {
@@ -326,10 +342,11 @@ export class RunnerHub {
 		}
 	}
 
-	private handleJobResult(msg: Record<string, unknown>): void {
+	private handleJobResult(ws: RunnerSocket, msg: Record<string, unknown>): void {
+		const senderRunnerId = this.socketToRunnerId.get(ws);
 		const jobId = typeof msg.jobId === "string" ? msg.jobId : "";
 		const job = this.activeJobs.get(jobId);
-		if (!job) return;
+		if (!job || !senderRunnerId || job.runnerId !== senderRunnerId) return;
 
 		this.activeJobs.delete(jobId);
 		const conn = this.runners.get(job.runnerId);
@@ -354,6 +371,15 @@ export class RunnerHub {
 		});
 	}
 
+	private failJobsForRunner(runnerId: string, reason: string): void {
+		for (const [jobId, job] of this.activeJobs.entries()) {
+			if (job.runnerId === runnerId) {
+				this.activeJobs.delete(jobId);
+				job.reject(new Error(`${reason} (job ${jobId})`));
+			}
+		}
+	}
+
 	public handleSocketClose(ws: RunnerSocket): void {
 		this.socketToToken.delete(ws);
 		const runnerId = this.socketToRunnerId.get(ws);
@@ -372,12 +398,7 @@ export class RunnerHub {
 		}
 
 		// Fail any in-flight jobs assigned to this runner
-		for (const [jobId, job] of this.activeJobs.entries()) {
-			if (job.runnerId === runnerId) {
-				this.activeJobs.delete(jobId);
-				job.reject(new Error(`Remote runner "${runnerId}" disconnected while running job ${jobId}`));
-			}
-		}
+		this.failJobsForRunner(runnerId, `Remote runner "${runnerId}" disconnected while running`);
 	}
 
 	public selectRunner(options?: { tags?: string[]; runnerId?: string }): RunnerInfo | null {

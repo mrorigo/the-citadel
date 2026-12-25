@@ -54,10 +54,18 @@ export interface WorkspaceManagerOptions {
 
 export class WorkspaceManager {
 	private workspaces = new Map<string, WorkspaceContext>();
+	private loading = new Map<string, Promise<WorkspaceContext>>();
 
 	constructor(private options: WorkspaceManagerOptions) {}
 
 	registerExisting(ctx: WorkspaceContext): void {
+		const prev = this.workspaces.get(ctx.projectId);
+		if (prev && prev !== ctx) {
+			prev.chatOps.stop();
+			if (prev.eventListener) {
+				prev.conductor.off("event", prev.eventListener);
+			}
+		}
 		this.attachEvents(ctx);
 		this.workspaces.set(ctx.projectId, ctx);
 	}
@@ -92,6 +100,17 @@ export class WorkspaceManager {
 		const existing = this.workspaces.get(projectId);
 		if (existing) return existing;
 
+		const inflight = this.loading.get(projectId);
+		if (inflight) return inflight;
+
+		const loadPromise = this.doLoadWorkspace(projectId, projectPath).finally(() => {
+			this.loading.delete(projectId);
+		});
+		this.loading.set(projectId, loadPromise);
+		return loadPromise;
+	}
+
+	private async doLoadWorkspace(projectId: string, projectPath: string): Promise<WorkspaceContext> {
 		const config = await loadConfig({ cwd: projectPath, allowDefault: true, isolated: true });
 		const pearls = new PearlsClient(join(projectPath, ".pearls"));
 		const queue = new WorkQueue(join(projectPath, ".citadel", "queue.sqlite"));
@@ -196,27 +215,32 @@ export class WorkspaceManager {
 	}
 
 	async unloadWorkspace(projectId: string): Promise<void> {
+		const inflight = this.loading.get(projectId);
+		if (inflight) {
+			await inflight.catch(() => {});
+		}
 		const ctx = this.workspaces.get(projectId);
 		if (!ctx) return;
-		await this.stopWorkspace(projectId);
+		this.workspaces.delete(projectId);
+		await this.stopWorkspaceContext(ctx);
+	}
+
+	private async stopWorkspaceContext(ctx: WorkspaceContext): Promise<void> {
+		if (ctx.conductor.getStatus().running) {
+			await ctx.conductor.stop().catch(() => {});
+		}
 		ctx.chatOps.stop();
 		if (ctx.eventListener) {
 			ctx.conductor.off("event", ctx.eventListener);
 		}
-		this.workspaces.delete(projectId);
 	}
 
 	async stopAll(): Promise<void> {
-		for (const ctx of this.workspaces.values()) {
-			if (ctx.conductor.getStatus().running) {
-				await ctx.conductor.stop().catch(() => {});
-			}
-			ctx.chatOps.stop();
-			if (ctx.eventListener) {
-				ctx.conductor.off("event", ctx.eventListener);
-			}
-		}
+		const entries = Array.from(this.workspaces.values());
 		this.workspaces.clear();
+		for (const ctx of entries) {
+			await this.stopWorkspaceContext(ctx);
+		}
 	}
 
 	async listSummaries(): Promise<WorkspaceSummary[]> {

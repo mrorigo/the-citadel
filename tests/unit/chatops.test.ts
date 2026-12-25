@@ -141,7 +141,7 @@ describe("ChatOps Adapters & Manager", () => {
 			channel: "telegram",
 		});
 		expect(res.ok).toBe(true);
-		expect(updatedPearl.status).toBe("in_progress");
+		expect(updatedPearl.status).toBe("open");
 		expect(updatedPearl.context.pending_decision).toBeUndefined();
 		expect(updatedPearl.context.decisions).toHaveLength(1);
 		expect(comments[0]).toContain("telegram:@origo");

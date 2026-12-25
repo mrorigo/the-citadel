@@ -176,7 +176,7 @@ export abstract class CoreAgent {
     /**
      * Override this to provide the system prompt.
      */
-    protected getSystemPrompt(defaultPrompt: string): string {
+    protected getSystemPrompt(defaultPrompt: string, _context?: AgentContext): string {
         return defaultPrompt;
     }
 
@@ -317,17 +317,19 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
 
     private resolveToolItem(rawName: string): { toolName: string; toolItem: any } {
         let toolName = rawName;
-        let toolItem = this.tools[toolName];
+        // Prefer context-bound dynamicTools over static default registrations
+        let toolItem = this.dynamicTools[toolName] || this.tools[toolName];
 
         if (!toolItem && toolName.length >= 5) {
-            const matches = Object.keys(this.tools).filter(
+            const allKeys = Array.from(
+                new Set([...Object.keys(this.dynamicTools), ...Object.keys(this.tools)]),
+            );
+            const matches = allKeys.filter(
                 (k) => k.endsWith(`_${toolName}`) || k.endsWith(`-${toolName}`),
             );
             if (matches.length === 1 && matches[0]) {
                 logger.info(`[${this.role}] Auto-resolved tool ${toolName} to ${matches[0]}`);
                 toolName = matches[0];
-                toolItem = this.tools[toolName] || this.dynamicTools[toolName];
-            } else {
                 toolItem = this.dynamicTools[toolName] || this.tools[toolName];
             }
         }
@@ -525,7 +527,7 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
         `,
         );
 
-        const system = this.getSystemPrompt(baseSystem);
+        const system = this.getSystemPrompt(baseSystem, context);
         const sessionDir = join(workspacePath, ".citadel", "sessions");
         const sessionId = context?.resumeSessionId || context?.pearlId;
         const sessionFile = sessionId ? join(sessionDir, `${sessionId}.json`) : null;
@@ -648,6 +650,7 @@ ${JSON.stringify(this.schemas[primaryTool], null, 2)}
                 if (step.finished) {
                     finished = true;
                     completionToolCalled = true;
+                    break;
                 }
             }
 

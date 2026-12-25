@@ -111,11 +111,14 @@ export async function handleProjectRoutes(
 	if (method === "DELETE" && deleteProjectMatch?.[1]) {
 		const id = decodeURIComponent(deleteProjectMatch[1]);
 		const removed = ctx.projectRegistry.remove(id);
-		if (removed && ctx.getActiveProjectId() === id) {
-			if (ctx.conductor.getStatus().running) {
-				await ctx.conductor.stop();
+		if (removed) {
+			await ctx.workspaceManager?.unloadWorkspace(id);
+			if (ctx.getActiveProjectId() === id) {
+				if (ctx.conductor.getStatus().running) {
+					await ctx.conductor.stop();
+				}
+				ctx.setActiveProjectId(null);
 			}
-			ctx.setActiveProjectId(null);
 		}
 		return ctx.json({ removed, id }, removed ? 200 : 404);
 	}
@@ -155,6 +158,7 @@ export async function handleSystemRoutes(
 		resetConfig();
 		const activeProjectId = ctx.getActiveProjectId();
 		if (activeProjectId) {
+			await ctx.workspaceManager?.unloadWorkspace(activeProjectId);
 			await ctx.switchProjectContext(brainRootDir, activeProjectId);
 		}
 		return ctx.json({ saved: true, path: configPath });

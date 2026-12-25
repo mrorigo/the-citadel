@@ -94,6 +94,8 @@ export class GitHubWatcher {
 	private getChangedFiles: GetChangedFilesFn;
 	private intervalMs: number;
 	private timer: Timer | null = null;
+	private isPolling = false;
+	private stopped = false;
 
 	constructor(options: {
 		pearls: PearlsClient;
@@ -117,7 +119,9 @@ export class GitHubWatcher {
 
 	public start(): void {
 		if (this.timer) return;
+		this.stopped = false;
 		this.timer = setInterval(() => {
+			if (this.isPolling || this.stopped) return;
 			void this.pollOnce().catch((err) => {
 				logger.warn("[GitHubWatcher] Poll error:", err);
 			});
@@ -125,6 +129,7 @@ export class GitHubWatcher {
 	}
 
 	public stop(): void {
+		this.stopped = true;
 		if (this.timer) {
 			clearInterval(this.timer);
 			this.timer = null;
@@ -140,17 +145,24 @@ export class GitHubWatcher {
 	}
 
 	public async pollOnce(): Promise<
-		Array<{ pearlId: string; action: "merged" | "auto_merged" | "updated" }>
+		Array<{ pearlId: string; action: "merged" | "auto_merged" | "closed" | "updated" }>
 	> {
+		if (this.isPolling) return [];
+		this.isPolling = true;
+		try {
 		const reviewPearls = await this.pearls.list("review");
-		const results: Array<{ pearlId: string; action: "merged" | "auto_merged" | "updated" }> = [];
+		const results: Array<{
+			pearlId: string;
+			action: "merged" | "auto_merged" | "closed" | "updated";
+		}> = [];
 
 		for (const pearl of reviewPearls) {
+			if (this.stopped) break;
 			const prUrl = this.extractPrUrl(pearl);
 			if (!prUrl) continue;
 
 			const snap = await this.fetchPrStatus(prUrl);
-			if (!snap) continue;
+			if (!snap || this.stopped) continue;
 
 			const moleculeId = pearl.parent || pearl.id;
 
@@ -169,6 +181,20 @@ export class GitHubWatcher {
 					this.conductor.emitEvent("worktree:cleaned", { moleculeId, pearlId: pearl.id });
 				}
 				results.push({ pearlId: pearl.id, action: "merged" });
+				continue;
+			}
+
+			if (snap.state === "CLOSED") {
+				const updated = await this.pearls.update(pearl.id, {
+					status: "needs_human",
+					context: {
+						...(pearl.context || {}),
+						pr_status: snap,
+						stuck_reason: "pr_closed",
+					},
+				});
+				this.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl: updated });
+				results.push({ pearlId: pearl.id, action: "closed" });
 				continue;
 			}
 
@@ -213,5 +239,8 @@ export class GitHubWatcher {
 		}
 
 		return results;
+		} finally {
+			this.isPolling = false;
+		}
 	}
 }

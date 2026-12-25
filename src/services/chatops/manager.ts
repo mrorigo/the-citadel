@@ -113,5 +113,6 @@ export class ChatOpsManager {
 				// ignore
 			}
 		}
+		this.adapters = [];
 	}
 }

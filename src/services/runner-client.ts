@@ -60,7 +60,31 @@ export class RunnerClient {
 
 	public start(): void {
 		this.stopped = false;
+		if (this.reconnectTimer) {
+			clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = null;
+		}
+		if (this.ws) {
+			const prev = this.ws;
+			this.ws = null;
+			try {
+				prev.close(1000, "Restarting runner connection");
+			} catch {
+				// ignore
+			}
+		}
 		this.connect();
+	}
+
+	private cancelInFlightWork(): void {
+		for (const pending of this.pendingPermissions.values()) {
+			pending.resolve({ decision: "deny" });
+		}
+		this.pendingPermissions.clear();
+		for (const ac of this.activeJobs.values()) {
+			ac.abort();
+		}
+		this.activeJobs.clear();
 	}
 
 	public stop(): void {
@@ -73,17 +97,15 @@ export class RunnerClient {
 			clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = null;
 		}
-		for (const ac of this.activeJobs.values()) {
-			ac.abort();
-		}
-		this.activeJobs.clear();
+		this.cancelInFlightWork();
 		if (this.ws) {
+			const prev = this.ws;
+			this.ws = null;
 			try {
-				this.ws.close(1000, "Runner stopped");
+				prev.close(1000, "Runner stopped");
 			} catch {
 				// ignore
 			}
-			this.ws = null;
 		}
 	}
 
@@ -96,20 +118,28 @@ export class RunnerClient {
 		this.ws = ws;
 
 		ws.addEventListener("open", () => {
+			if (this.ws !== ws || this.stopped) return;
 			this.reconnectAttempt = 0;
-			void this.sendHello();
+			void this.sendHello(ws).catch((err) => {
+				logger.warn(`[RunnerClient] sendHello failed: ${String(err)}`);
+			});
 			this.startHeartbeat();
 		});
 
 		ws.addEventListener("message", (event) => {
+			if (this.ws !== ws || this.stopped) return;
 			this.handleMessage(String(event.data));
 		});
 
 		ws.addEventListener("close", (event) => {
+			if (this.ws !== ws) return;
+			this.ws = null;
 			if (this.heartbeatTimer) {
 				clearInterval(this.heartbeatTimer);
 				this.heartbeatTimer = null;
 			}
+			// Daemon already failed jobs on disconnect; cancel local jobs & unblock pending permissions
+			this.cancelInFlightWork();
 			if (this.stopped) return;
 			if (event.code === 4001) {
 				logger.error("[RunnerClient] Runner token was revoked by daemon. Exiting.");
@@ -120,19 +150,25 @@ export class RunnerClient {
 			const delay = Math.min(30_000, baseMs * 2 ** Math.min(this.reconnectAttempt, 5));
 			this.reconnectAttempt += 1;
 			logger.warn(`[RunnerClient] Disconnected (code=${event.code}). Reconnecting in ${delay}ms...`);
-			this.reconnectTimer = setTimeout(() => this.connect(), delay);
+			if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+			this.reconnectTimer = setTimeout(() => {
+				this.reconnectTimer = null;
+				this.connect();
+			}, delay);
 		});
 
 		ws.addEventListener("error", (err) => {
+			if (this.ws !== ws) return;
 			logger.warn(`[RunnerClient] WebSocket error: ${String(err)}`);
 		});
 	}
 
-	private async sendHello(): Promise<void> {
+	private async sendHello(expectedWs: WebSocket): Promise<void> {
 		const acpAgents = detectInstalledAcpClis();
 		const ollama = acpAgents.includes("ollama")
 			? await checkOllamaReachable()
 			: { reachable: false, models: [] };
+		if (this.ws !== expectedWs || this.stopped) return;
 
 		this.send({
 			type: "runner:hello",

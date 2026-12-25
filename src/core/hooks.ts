@@ -10,6 +10,7 @@ export class Hook {
 	private onSettled?: TicketSettledCallback;
 	private pollingInterval: number = 1000;
 	private isRunning: boolean = false;
+	private loopGeneration: number = 0;
 	private activeTicketId: string | null = null;
 	private heartbeatTimer: Timer | null = null;
 
@@ -39,19 +40,22 @@ export class Hook {
 	start() {
 		if (this.isRunning) return;
 		this.isRunning = true;
-		this.loop();
+		const gen = ++this.loopGeneration;
+		void this.loop(gen);
 	}
 
 	stop() {
+		if (!this.isRunning) return;
 		this.isRunning = false;
+		this.loopGeneration++;
 		if (this.heartbeatTimer) {
 			clearInterval(this.heartbeatTimer);
 			this.heartbeatTimer = null;
 		}
 	}
 
-	private async loop() {
-		while (this.isRunning) {
+	private async loop(gen: number) {
+		while (this.isRunning && this.loopGeneration === gen) {
 			let processed = false;
 			try {
 				processed = await this.cycle();
@@ -63,7 +67,7 @@ export class Hook {
 				}
 			}
 
-			if (this.isRunning) {
+			if (this.isRunning && this.loopGeneration === gen) {
 				// Adaptive polling: if we found work, check again sooner.
 				// If no work, wait the full polling interval.
 				const delay = processed ? 0 : this.pollingInterval;
@@ -82,25 +86,36 @@ export class Hook {
 		this.startHeartbeat(ticket.id);
 
 		let outcome: "completed" | "failed" = "completed";
+		let handlerSucceeded = false;
+		let output: unknown;
 		try {
 			// 3. Execute handler
-			const output = await this.handler(ticket);
-
-			// 4. Mark complete
-			this.queue.complete(ticket.id, output);
+			output = await this.handler(ticket);
+			handlerSucceeded = true;
 		} catch (error) {
 			outcome = "failed";
 			console.error(`Hook ${this.agentId} task failed:`, error);
-			// 5. Mark failed with maxRetries limit
-			this.queue.fail(ticket.id, false, this.maxRetries);
-		} finally {
-			this.activeTicketId = null;
-			this.stopHeartbeat();
+			// 5. Mark failed with maxRetries limit (fenced by agentId so we never fail another worker's ticket)
+			this.queue.fail(ticket.id, false, this.maxRetries, this.agentId);
+		}
+
+		if (handlerSucceeded) {
 			try {
-				this.onSettled?.(ticket, outcome);
-			} catch (cbErr) {
-				console.error(`Hook ${this.agentId} onSettled callback failed:`, cbErr);
+				// 4. Mark complete (fenced by agentId)
+				this.queue.complete(ticket.id, output, this.agentId);
+			} catch (completeErr) {
+				// Lease may have been lost or already settled; do NOT call fail() on another worker's ticket
+				outcome = "failed";
+				console.error(`Hook ${this.agentId} failed to complete ticket ${ticket.id}:`, completeErr);
 			}
+		}
+
+		this.activeTicketId = null;
+		this.stopHeartbeat();
+		try {
+			this.onSettled?.(ticket, outcome);
+		} catch (cbErr) {
+			console.error(`Hook ${this.agentId} onSettled callback failed:`, cbErr);
 		}
 
 		return true;
@@ -110,7 +125,7 @@ export class Hook {
 		// Heartbeat every 10s (assuming 300s timeout)
 		this.heartbeatTimer = setInterval(() => {
 			try {
-				this.queue.heartbeat(ticketId);
+				this.queue.heartbeat(ticketId, undefined, this.agentId);
 			} catch (e) {
 				console.error(`Hook ${this.agentId} heartbeat failed:`, e);
 			}

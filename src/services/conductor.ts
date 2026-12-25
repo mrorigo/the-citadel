@@ -51,6 +51,7 @@ export interface ConductorEvent {
 
 export class Conductor extends EventEmitter {
 	private isRunning = false;
+	private routerGeneration = 0;
 	private routerTimer: Timer | null = null;
 	private consecutiveFailures = 0;
 	private config: CitadelConfig;
@@ -384,16 +385,22 @@ export class Conductor extends EventEmitter {
 									throw error;
 								}
 
-								// Agent crashed - mark as failed
+								// Agent crashed - mark as failed only if still in_progress (avoid clobbering concurrent transitions)
 								logger.error(
 									`[${role}] Agent failed for ${ticket.pearl_id}`,
 									error,
 								);
-								const currentLabels = pearl?.labels || [];
-								await this.pearls.update(ticket.pearl_id, {
-									status: "open",
-									labels: [...currentLabels, "failed", "agent-error"],
-								});
+								this.updateTelemetry(ticket.pearl_id, { state: "idle", role });
+								const latest = await this.pearls.get(ticket.pearl_id).catch(() => pearl);
+								if (latest?.status === "in_progress") {
+									const currentLabels = Array.from(
+										new Set([...(latest.labels || []), "failed", "agent-error"]),
+									);
+									await this.pearls.update(ticket.pearl_id, {
+										status: "open",
+										labels: currentLabels,
+									});
+								}
 								// Rethrow to ensure ticket is failed in queue
 								throw error;
 							}
@@ -562,10 +569,14 @@ export class Conductor extends EventEmitter {
 									`[${gkRole}] Agent failed for ${ticket.pearl_id}`,
 									error,
 								);
-								await this.pearls.update(ticket.pearl_id, {
-									status: "verify",
-									labels: Array.from(new Set([...(pearl.labels || []), "evaluator-error"])),
-								});
+								this.updateTelemetry(ticket.pearl_id, { state: "idle", role: gkRole });
+								const latest = await this.pearls.get(ticket.pearl_id).catch(() => pearl);
+								if (latest?.status === "verify") {
+									await this.pearls.update(ticket.pearl_id, {
+										status: "verify",
+										labels: Array.from(new Set([...(latest.labels || []), "evaluator-error"])),
+									});
+								}
 								// Rethrow so Hook marks the ticket failed with retry backoff instead of spinning every 5s
 								throw error;
 							}
@@ -589,13 +600,17 @@ export class Conductor extends EventEmitter {
 	async start() {
 		if (this.isRunning) return;
 		this.isRunning = true;
+		this.consecutiveFailures = 0;
+		const gen = ++this.routerGeneration;
 		logger.info("[Conductor] Starting...");
 
 		// Initialize MCP
 		await getMCPService().initialize();
+		if (!this.isRunning || this.routerGeneration !== gen) return;
 
 		// Check environment sanity
 		const healthy = await this.validateEnvironment();
+		if (!this.isRunning || this.routerGeneration !== gen) return;
 		if (!healthy) {
 			this.isRunning = false;
 			await getMCPService().shutdown();
@@ -612,11 +627,14 @@ export class Conductor extends EventEmitter {
 
 		// Start Router Loop
 		this.emitEvent("conductor:status", { running: true });
-		this.routerLoop();
+		void this.routerLoop(gen);
 	}
 
 	async stop() {
+		if (!this.isRunning) return;
 		this.isRunning = false;
+		this.routerGeneration++;
+		this.consecutiveFailures = 0;
 		logger.info("[Conductor] Stopping...");
 
 		for (const pool of this.pools.values()) {
@@ -698,8 +716,8 @@ export class Conductor extends EventEmitter {
 		return true;
 	}
 
-	private async routerLoop() {
-		if (!this.isRunning) return;
+	private async routerLoop(gen: number) {
+		if (!this.isRunning || this.routerGeneration !== gen) return;
 
 		let nextDelay = 5000; // Default 5s
 
@@ -745,8 +763,8 @@ export class Conductor extends EventEmitter {
 			);
 		}
 
-		if (this.isRunning) {
-			this.routerTimer = setTimeout(() => this.routerLoop(), nextDelay);
+		if (this.isRunning && this.routerGeneration === gen) {
+			this.routerTimer = setTimeout(() => void this.routerLoop(gen), nextDelay);
 		}
 	}
 

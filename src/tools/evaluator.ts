@@ -69,7 +69,7 @@ export const createRejectWorkTool = (_context: AgentContext, pearls?: import("..
                 throw new Error("No pearlId found in context");
 
             const pearl = await activePearls.get(pearlId);
-            const labels = new Set(pearl.labels || []);
+            const labels = new Set((pearl.labels || []).filter((l: string) => l !== "verify"));
             labels.add("rejected");
 
             const prevRejections = Number(pearl.context?.rejection_count || 0);
@@ -84,14 +84,27 @@ export const createRejectWorkTool = (_context: AgentContext, pearls?: import("..
             if (nextRejections > maxRejections) {
                 labels.add("hitl:decision");
                 const decision = {
+                    id: `dec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
                     question: `Gatekeeper rejected this task ${nextRejections} times. How should we proceed?`,
-                    context: `Latest rejection: ${args.reason}\n\nFeedback: ${args.feedback}`,
                     options: [
-                        { label: "Send back to worker with my guidance", recommended: true },
-                        { label: "Approve as-is and override Gatekeeper" },
-                        { label: "Fail and close this task" },
+                        {
+                            id: "send_back",
+                            label: "Send back to worker with my guidance",
+                            rationale: `Latest rejection: ${args.reason}`,
+                            recommended: true,
+                        },
+                        {
+                            id: "override_approve",
+                            label: "Approve as-is and override Gatekeeper",
+                        },
+                        {
+                            id: "fail_close",
+                            label: "Fail and close this task",
+                        },
                     ],
-                    createdAt: new Date().toISOString(),
+                    allow_free_text: true,
+                    created_at: new Date().toISOString(),
+                    source: "gatekeeper_rejection",
                 };
                 await activePearls.update(pearlId, {
                     status: "needs_human",
@@ -151,7 +164,7 @@ export const createFailWorkTool = (_context: AgentContext, pearls?: import("../c
                 throw new Error("No pearlId found in context");
 
             const pearl = await activePearls.get(pearlId);
-            const labels = new Set(pearl.labels || []);
+            const labels = new Set((pearl.labels || []).filter((l: string) => l !== "verify"));
             labels.add("failed");
 
             await activePearls.update(pearlId, {
