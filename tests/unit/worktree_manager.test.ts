@@ -78,4 +78,100 @@ describe("WorktreeManager", () => {
 		expect(real.pruned).toContain("mol-2002");
 		expect(manager.get("mol-2002")?.status).toBe("cleaned");
 	});
+
+	test("reports integration status and lands locally via fast-forward with cleanup", () => {
+		const wt = manager.provision("mol-3001", "Local Land");
+		writeFileSync(join(wt.path, "feature.txt"), "hello world\n");
+
+		const dirtyStatus = manager.getIntegrationStatus("mol-3001");
+		expect(dirtyStatus?.dirty).toBe(true);
+		expect(dirtyStatus?.dirtyFiles).toContain("feature.txt");
+		expect(dirtyStatus?.canFastForward).toBe(false);
+
+		spawnSync("git", ["add", "feature.txt"], { cwd: wt.path });
+		spawnSync("git", ["commit", "-m", "feat: add feature"], { cwd: wt.path });
+
+		const cleanStatus = manager.getIntegrationStatus("mol-3001");
+		expect(cleanStatus?.dirty).toBe(false);
+		expect(cleanStatus?.aheadCount).toBe(1);
+		expect(cleanStatus?.behindCount).toBe(0);
+		expect(cleanStatus?.hasRemote).toBe(false);
+		expect(cleanStatus?.canFastForward).toBe(true);
+
+		const landed = manager.landLocal("mol-3001", { strategy: "ff-only", cleanup: true });
+		expect(landed.ok).toBe(true);
+		expect(landed.baseBranch).toBe("main");
+		expect(landed.cleaned).toBe(true);
+		expect(landed.headSha).toBeTruthy();
+		expect(existsSync(wt.path)).toBe(false);
+		expect(readFileSync(join(repoDir, "feature.txt"), "utf-8")).toBe("hello world\n");
+	});
+
+	test("auto-rebases onto advancing main before landing locally", () => {
+		const wt = manager.provision("mol-3002", "Rebase Land");
+		writeFileSync(join(wt.path, "branch-file.txt"), "from branch\n");
+		spawnSync("git", ["add", "branch-file.txt"], { cwd: wt.path });
+		spawnSync("git", ["commit", "-m", "feat: branch file"], { cwd: wt.path });
+
+		// Advance main with a non-conflicting commit
+		writeFileSync(join(repoDir, "main-file.txt"), "from main\n");
+		spawnSync("git", ["add", "main-file.txt"], { cwd: repoDir });
+		spawnSync("git", ["commit", "-m", "chore: main advance"], { cwd: repoDir });
+
+		const status = manager.getIntegrationStatus("mol-3002");
+		expect(status?.aheadCount).toBe(1);
+		expect(status?.behindCount).toBe(1);
+		expect(status?.canFastForward).toBe(false);
+
+		const landed = manager.landLocal("mol-3002", { strategy: "ff-only", cleanup: true });
+		expect(landed.ok).toBe(true);
+		expect(existsSync(join(repoDir, "branch-file.txt"))).toBe(true);
+		expect(existsSync(join(repoDir, "main-file.txt"))).toBe(true);
+	});
+
+	test("detects rebase conflict, aborts cleanly, and reports conflicted files", () => {
+		const wt = manager.provision("mol-3003", "Conflict Test");
+		writeFileSync(join(wt.path, "README.md"), "# Branch version\n");
+		spawnSync("git", ["add", "README.md"], { cwd: wt.path });
+		spawnSync("git", ["commit", "-m", "feat: branch readme"], { cwd: wt.path });
+
+		writeFileSync(join(repoDir, "README.md"), "# Main conflicting version\n");
+		spawnSync("git", ["add", "README.md"], { cwd: repoDir });
+		spawnSync("git", ["commit", "-m", "chore: main readme"], { cwd: repoDir });
+
+		const landed = manager.landLocal("mol-3003", { strategy: "ff-only", cleanup: true });
+		expect(landed.ok).toBe(false);
+		expect(landed.conflicted).toBe(true);
+		expect(landed.conflictedFiles).toContain("README.md");
+		// Worktree remains active and not stuck mid-rebase
+		expect(existsSync(wt.path)).toBe(true);
+		const afterStatus = manager.getIntegrationStatus("mol-3003");
+		expect(afterStatus?.rebaseInProgress).toBe(false);
+	});
+
+	test("lands locally via squash strategy", () => {
+		const wt = manager.provision("mol-3004", "Squash Test");
+		writeFileSync(join(wt.path, "a.txt"), "a\n");
+		spawnSync("git", ["add", "a.txt"], { cwd: wt.path });
+		spawnSync("git", ["commit", "-m", "wip 1"], { cwd: wt.path });
+
+		writeFileSync(join(wt.path, "b.txt"), "b\n");
+		spawnSync("git", ["add", "b.txt"], { cwd: wt.path });
+		spawnSync("git", ["commit", "-m", "wip 2"], { cwd: wt.path });
+
+		const landed = manager.landLocal("mol-3004", {
+			strategy: "squash",
+			commitMessage: "feat: squashed work",
+			cleanup: true,
+		});
+		expect(landed.ok).toBe(true);
+		expect(landed.strategy).toBe("squash");
+		expect(existsSync(join(repoDir, "a.txt"))).toBe(true);
+		expect(existsSync(join(repoDir, "b.txt"))).toBe(true);
+		const logRes = spawnSync("git", ["log", "-1", "--pretty=%s"], {
+			cwd: repoDir,
+			encoding: "utf-8",
+		});
+		expect(logRes.stdout.trim()).toBe("feat: squashed work");
+	});
 });

@@ -91,6 +91,7 @@ const WORKER_TOOLS = new Set([
 	"fail_work",
 	"record_proof",
 	"delegate_task",
+	"integrate_worktree",
 ]);
 
 const GATEKEEPER_TOOLS = new Set([
@@ -121,6 +122,7 @@ const OPERATOR_TOOLS = new Set([
 	"approve_work",
 	"reject_work",
 	"record_proof",
+	"integrate_worktree",
 ]);
 
 export const WORKSPACE_SCOPED_TOOLS = new Set([
@@ -137,6 +139,7 @@ export const WORKSPACE_SCOPED_TOOLS = new Set([
 	"approve_work",
 	"reject_work",
 	"record_proof",
+	"integrate_worktree",
 ]);
 
 export const TOOL_OUTPUT_SCHEMAS: Record<string, Record<string, unknown>> = {

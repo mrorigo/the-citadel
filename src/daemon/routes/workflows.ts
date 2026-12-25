@@ -1,3 +1,5 @@
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BrainIndex, type BrainKind } from "../../core/brain";
@@ -119,6 +121,193 @@ export async function handleBrainAndFormulaRoutes(
 
 	if (method === "GET" && path === "/api/worktrees") {
 		return ctx.json({ worktrees: ctx.worktrees ? ctx.worktrees.list() : [] });
+	}
+
+	const worktreeStatusMatch = path.match(/^\/api\/worktrees\/([^/]+)\/status$/);
+	if (method === "GET" && worktreeStatusMatch?.[1]) {
+		const moleculeId = decodeURIComponent(worktreeStatusMatch[1]);
+		if (!ctx.worktrees) {
+			return ctx.json({ error: "Worktree manager not enabled" }, 404);
+		}
+		const status = ctx.worktrees.getIntegrationStatus(moleculeId);
+		if (!status) {
+			return ctx.json({ error: `No active worktree for molecule ${moleculeId}` }, 404);
+		}
+		return ctx.json({ status });
+	}
+
+	const integrateWorktreeMatch = path.match(/^\/api\/worktrees\/([^/]+)\/integrate$/);
+	if (method === "POST" && integrateWorktreeMatch?.[1]) {
+		const moleculeId = decodeURIComponent(integrateWorktreeMatch[1]);
+		if (!ctx.worktrees) {
+			return ctx.json({ error: "Worktree manager not enabled" }, 404);
+		}
+		const wt = ctx.worktrees.get(moleculeId);
+		if (!wt || wt.status !== "active") {
+			return ctx.json({ error: `No active worktree for molecule ${moleculeId}` }, 404);
+		}
+		const status = ctx.worktrees.getIntegrationStatus(moleculeId);
+		if (!status) {
+			return ctx.json({ error: `Unable to inspect worktree for molecule ${moleculeId}` }, 404);
+		}
+
+		const body = (await req.json().catch(() => ({}))) as {
+			mode?: "auto" | "local" | "pr";
+			strategy?: "ff-only" | "squash";
+			baseBranch?: string;
+			title?: string;
+			body?: string;
+			draft?: boolean;
+			cleanup?: boolean;
+			runProofs?: boolean;
+			pearlId?: string;
+			commitMessage?: string;
+		};
+
+		const mode =
+			body.mode === "local" || body.mode === "pr"
+				? body.mode
+				: status.hasRemote
+					? "pr"
+					: "local";
+		const targetPearlId = body.pearlId || moleculeId;
+		const pearl = await ctx.pearls.get(targetPearlId).catch(() => null);
+
+		// Optional post-rebase command proof verification before landing/pushing
+		if (body.runProofs !== false && pearl) {
+			const reqProofs = Array.isArray(pearl.context?.required_proofs)
+				? (pearl.context.required_proofs as Array<{ kind: string; label: string; command?: string; required?: boolean }>)
+				: [];
+			const cmdProofs = reqProofs.filter((p) => p.kind === "command" && p.command?.trim() && p.required !== false);
+			if (cmdProofs.length > 0 && existsSync(wt.path)) {
+				const rebase = ctx.worktrees.rebaseOntoBase(moleculeId, {
+					baseBranch: body.baseBranch || status.baseBranch,
+					fetch: mode === "pr",
+					abortOnConflict: true,
+				});
+				if (!rebase.ok) {
+					return ctx.json(
+						{
+							ok: false,
+							mode,
+							conflicted: rebase.conflicted,
+							conflictedFiles: rebase.conflictedFiles,
+							error: rebase.message || "Rebase conflict before proof verification",
+						},
+						409,
+					);
+				}
+
+				const existingProofs = Array.isArray(pearl.context?.proofs)
+					? [...(pearl.context.proofs as Array<Record<string, unknown>>)]
+					: [];
+				const failedProofs: Array<{ label: string; command: string; output: string }> = [];
+				for (const cp of cmdProofs) {
+					const res = spawnSync(cp.command!, {
+						cwd: wt.path,
+						shell: true,
+						encoding: "utf-8",
+						timeout: 60_000,
+					});
+					const combined = `${res.stdout || ""}${res.stderr ? `\n${res.stderr}` : ""}`.trim();
+					existingProofs.push({
+						kind: "command",
+						label: cp.label,
+						status: res.status === 0 ? "pass" : "fail",
+						command: cp.command,
+						output: combined.slice(0, 4000),
+						recorded_by: "integrator",
+						recorded_at: new Date().toISOString(),
+					});
+					if (res.status !== 0) {
+						failedProofs.push({
+							label: cp.label,
+							command: cp.command!,
+							output: combined.slice(0, 1000),
+						});
+					}
+				}
+				const updatedProofPearl = await ctx.pearls.update(pearl.id, {
+					context: { ...(pearl.context || {}), proofs: existingProofs },
+				});
+				ctx.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl: updatedProofPearl });
+				if (failedProofs.length > 0) {
+					await ctx.pearls.addComment(
+						pearl.id,
+						`Integration blocked: post-rebase proofs failed (${failedProofs.map((f) => f.label).join(", ")}).`,
+					);
+					return ctx.json(
+						{
+							ok: false,
+							mode,
+							error: `Post-rebase proofs failed: ${failedProofs.map((f) => f.label).join(", ")}`,
+							failedProofs,
+						},
+						422,
+					);
+				}
+			}
+		}
+
+		if (mode === "local") {
+			const result = ctx.worktrees.landLocal(moleculeId, {
+				baseBranch: body.baseBranch || status.baseBranch,
+				strategy: body.strategy || "ff-only",
+				commitMessage: body.commitMessage || (pearl ? `feat: ${pearl.title} [${pearl.id}]` : undefined),
+				cleanup: body.cleanup !== false,
+				fetch: false,
+			});
+			if (!result.ok) {
+				return ctx.json({ ...result, mode }, result.conflicted ? 409 : 400);
+			}
+			if (result.cleaned) {
+				ctx.conductor.emitEvent("worktree:cleaned", { moleculeId });
+			}
+			if (pearl) {
+				const updated = await ctx.pearls.update(pearl.id, {
+					status: "done",
+					acceptance_test: `Landed locally onto ${result.baseBranch} (${result.strategy}) at ${result.headSha?.slice(0, 8) || "HEAD"}`,
+				});
+				await ctx.pearls.addComment(
+					pearl.id,
+					`Worktree branch \`${result.mergedBranch}\` landed onto \`${result.baseBranch}\` (${result.strategy}, commit \`${result.headSha?.slice(0, 8) || "HEAD"}\`).`,
+				);
+				ctx.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl: updated });
+				if (pearl.parent) {
+					const parent = await ctx.pearls.get(pearl.parent).catch(() => null);
+					if (parent && parent.status !== "done") {
+						await ctx.conductor.tryAutoCloseContainer(parent).catch(() => {});
+					}
+				}
+			}
+			return ctx.json({ ...result, mode });
+		}
+
+		const prResult = ctx.worktrees.openPullRequest(moleculeId, {
+			title: body.title || pearl?.title || `Integrate ${wt.branch}`,
+			body: body.body || pearl?.description || undefined,
+			baseBranch: body.baseBranch || status.baseBranch,
+			draft: body.draft,
+			rebaseFirst: true,
+		});
+		if (!prResult.ok) {
+			return ctx.json({ ...prResult, mode }, prResult.conflicted ? 409 : 400);
+		}
+		if (pearl && prResult.prUrl) {
+			const updated = await ctx.pearls.update(pearl.id, {
+				status: pearl.status === "done" ? "done" : "review",
+				context: {
+					...(pearl.context || {}),
+					pr_url: prResult.prUrl,
+				},
+			});
+			await ctx.pearls.addComment(
+				pearl.id,
+				`${prResult.alreadyExisted ? "Linked existing" : "Opened"} Pull Request: ${prResult.prUrl}`,
+			);
+			ctx.conductor.emitEvent("pearl:updated", { pearlId: pearl.id, pearl: updated });
+		}
+		return ctx.json({ ...prResult, mode });
 	}
 
 	if (method === "POST" && path === "/api/worktrees/prune") {

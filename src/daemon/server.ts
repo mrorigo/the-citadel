@@ -176,6 +176,8 @@ export class DaemonServer {
 			conductor: this.conductor,
 			pearls: this.pearls,
 			workflowEngine: this.workflowEngine,
+			worktrees: this.worktrees,
+			getWorktrees: () => this.worktrees,
 			workspaceManager: this.workspaceManager,
 			runnerHub: this.runnerHub,
 			getActiveWorkspaceId: () => this.activeProjectId,

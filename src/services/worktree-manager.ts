@@ -3,6 +3,29 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { logger } from "../core/logger";
+import {
+	getWorktreeIntegrationStatus,
+	type LandLocalOptions,
+	type LandLocalResult,
+	landWorktreeLocal,
+	type OpenPrOptions,
+	type OpenPrResult,
+	openWorktreePullRequest,
+	type RebaseWorktreeOptions,
+	type RebaseWorktreeResult,
+	rebaseWorktreeOntoBase,
+	type WorktreeIntegrationStatus,
+} from "./worktree-integration";
+
+export type {
+	LandLocalOptions,
+	LandLocalResult,
+	OpenPrOptions,
+	OpenPrResult,
+	RebaseWorktreeOptions,
+	RebaseWorktreeResult,
+	WorktreeIntegrationStatus,
+};
 
 export interface WorktreeRecord {
 	molecule_id: string;
@@ -270,6 +293,42 @@ export class WorktreeManager {
 		}
 
 		return { pruned };
+	}
+
+	public getRepoRoot(): string {
+		return this.repoRoot;
+	}
+
+	public getIntegrationStatus(
+		moleculeId: string,
+		preferredBase?: string,
+	): WorktreeIntegrationStatus | null {
+		const record = this.get(moleculeId);
+		if (!record || record.status !== "active") return null;
+		return getWorktreeIntegrationStatus(this.repoRoot, record, preferredBase);
+	}
+
+	public rebaseOntoBase(
+		moleculeId: string,
+		options: RebaseWorktreeOptions = {},
+	): RebaseWorktreeResult {
+		const record = this.get(moleculeId);
+		if (!record || record.status !== "active") {
+			return {
+				ok: false,
+				baseRef: options.baseBranch || "main",
+				message: `No active worktree found for molecule ${moleculeId}`,
+			};
+		}
+		return rebaseWorktreeOntoBase(this.repoRoot, record, options);
+	}
+
+	public landLocal(moleculeId: string, options: LandLocalOptions = {}): LandLocalResult {
+		return landWorktreeLocal(this, this.repoRoot, moleculeId, options);
+	}
+
+	public openPullRequest(moleculeId: string, options: OpenPrOptions): OpenPrResult {
+		return openWorktreePullRequest(this, this.repoRoot, moleculeId, options);
 	}
 
 	public close(): void {

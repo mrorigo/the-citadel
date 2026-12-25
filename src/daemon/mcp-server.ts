@@ -1,11 +1,14 @@
 import { getConfig } from "../config";
+import { evaluateAutonomyPolicy } from "../core/autonomy";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
 import { validateSubmissionEvidence } from "../core/submission-evidence";
 import type { Conductor } from "../services/conductor";
+import { defaultGetChangedFiles } from "../services/github-watcher";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
 import type { WorkflowEngine } from "../services/workflow-engine";
+import type { WorktreeManager } from "../services/worktree-manager";
 import { AskDecisionInputSchema, requestHumanDecision } from "../tools/decision";
 import {
 	MCP_RESOURCES,
@@ -27,6 +30,8 @@ export interface CitadelMcpDeps {
 	conductor: Conductor;
 	pearls: PearlsClient;
 	workflowEngine: WorkflowEngine;
+	worktrees?: WorktreeManager;
+	getWorktrees?: () => WorktreeManager | undefined;
 	workspaceManager?: WorkspaceManager;
 	runnerHub?: RunnerHub;
 	getActiveWorkspaceId?: () => string | null;
@@ -363,6 +368,33 @@ const MCP_TOOLS = [
 		description: "List all connected remote runners, their tags, capabilities, and available job slots.",
 		inputSchema: { type: "object", properties: {} },
 	},
+	{
+		name: "integrate_worktree",
+		description:
+			"Integrate a ticket's isolated Git worktree by landing locally (rebase + fast-forward/squash) or pushing and opening a GitHub PR. Enforces autonomy fences and escalates rebase conflicts via needs_human.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId"],
+			properties: {
+				pearlId: { type: "string" },
+				mode: {
+					type: "string",
+					enum: ["auto", "local", "pr"],
+					description: "auto picks 'pr' when a Git remote exists, otherwise 'local'.",
+				},
+				strategy: {
+					type: "string",
+					enum: ["ff-only", "squash"],
+					description: "Merge strategy for local landing (default: ff-only).",
+				},
+				baseBranch: { type: "string" },
+				title: { type: "string" },
+				body: { type: "string" },
+				draft: { type: "boolean" },
+				cleanup: { type: "boolean" },
+			},
+		},
+	},
 ];
 
 export class CitadelMcpHandler {
@@ -506,6 +538,7 @@ export class CitadelMcpHandler {
 		conductor: Conductor;
 		pearls: PearlsClient;
 		workflowEngine: WorkflowEngine;
+		worktrees?: WorktreeManager;
 	}> {
 		if (workspaceHint && this.deps.workspaceManager) {
 			const resolvedId = this.deps.workspaceManager.resolveId(workspaceHint);
@@ -517,12 +550,14 @@ export class CitadelMcpHandler {
 				conductor: ctx.conductor,
 				pearls: ctx.pearls,
 				workflowEngine: ctx.workflowEngine,
+				worktrees: ctx.worktrees,
 			};
 		}
 		return {
 			conductor: this.deps.conductor,
 			pearls: this.deps.pearls,
 			workflowEngine: this.deps.workflowEngine,
+			worktrees: this.deps.getWorktrees?.() ?? this.deps.worktrees,
 		};
 	}
 
@@ -584,7 +619,7 @@ export class CitadelMcpHandler {
 		}
 
 		const scoped = await this.resolveScopedDeps(workspaceHint);
-		const { pearls, conductor, workflowEngine } = scoped;
+		const { pearls, conductor, workflowEngine, worktrees } = scoped;
 
 		if (name === "resolve_decision") {
 			const pearlId = String(args.pearlId || "");
@@ -791,13 +826,188 @@ export class CitadelMcpHandler {
 				if (current.status === "open") {
 					await pearls.update(pearlId, { status: "in_progress" });
 				}
+				const prUrl =
+					typeof output === "object" &&
+					output !== null &&
+					typeof (output as Record<string, unknown>).pr_url === "string"
+						? ((output as Record<string, unknown>).pr_url as string).trim()
+						: undefined;
+				const nextStatus = prUrl ? "review" : "verify";
 				const updated = await pearls.update(pearlId, {
-					status: "verify",
+					status: nextStatus,
 					output,
+					...(prUrl
+						? {
+								context: {
+									...(current.context || {}),
+									pr_url: prUrl,
+								},
+							}
+						: {}),
 				});
-				await pearls.addComment(pearlId, `Work submitted: ${summary}`);
+				await pearls.addComment(
+					pearlId,
+					prUrl ? `Work submitted with PR ${prUrl}: ${summary}` : `Work submitted: ${summary}`,
+				);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
-				return { status: "verify", pearl: updated };
+				return { status: nextStatus, pearl: updated };
+			}
+
+			case "integrate_worktree": {
+				const pearlId = String(args.pearlId);
+				if (!worktrees) {
+					throw new Error("Worktree manager is not enabled in this workspace.");
+				}
+				const pearl = await pearls.get(pearlId);
+				const moleculeId = pearl.parent || pearl.id;
+				const status = worktrees.getIntegrationStatus(
+					moleculeId,
+					args.baseBranch ? String(args.baseBranch) : undefined,
+				);
+				if (!status) {
+					throw new Error(`No active worktree found for pearl ${pearlId} (molecule ${moleculeId}).`);
+				}
+				const requestedMode = args.mode ? String(args.mode) : "auto";
+				const mode: "local" | "pr" =
+					requestedMode === "local" || requestedMode === "pr"
+						? requestedMode
+						: status.hasRemote
+							? "pr"
+							: "local";
+
+				const changedFiles = defaultGetChangedFiles(pearl, worktrees);
+				const overridePreset =
+					typeof pearl.context?.autonomy_preset === "string"
+						? pearl.context.autonomy_preset
+						: undefined;
+				const effective = conductor.getEffectivePolicy(overridePreset);
+				const evalRes = evaluateAutonomyPolicy(
+					changedFiles,
+					{
+						...effective.policy,
+						autoMerge: true,
+					},
+					true,
+				);
+				if (!evalRes.canAutoMerge && evalRes.requiresHumanApproval) {
+					const decision = await requestHumanDecision(
+						pearlId,
+						{
+							question: `Integration of branch ${status.branch} requires human approval: ${evalRes.reason}`,
+							context_refs: changedFiles.slice(0, 15),
+							allow_free_text: true,
+							options: [
+								{ id: "approve_land", label: "Approve and land/open PR", recommended: true },
+								{ id: "keep_branch", label: "Keep worktree branch for manual review", recommended: false },
+							],
+						},
+						pearls,
+						(id, dec) => conductor.emitEvent("decision:requested", { pearlId: id, decision: dec }),
+					);
+					return { ok: false, escalated: true, reason: evalRes.reason, decision };
+				}
+
+				if (mode === "local") {
+					const result = worktrees.landLocal(moleculeId, {
+						baseBranch: args.baseBranch ? String(args.baseBranch) : status.baseBranch,
+						strategy: args.strategy === "squash" ? "squash" : "ff-only",
+						commitMessage: args.title ? String(args.title) : `feat: ${pearl.title} [${pearl.id}]`,
+						cleanup: args.cleanup !== false,
+						fetch: false,
+					});
+					if (!result.ok) {
+						if (result.conflicted) {
+							const decision = await requestHumanDecision(
+								pearlId,
+								{
+									question: `Rebase conflict while landing ${status.branch} onto ${result.baseBranch}.`,
+									context_refs: result.conflictedFiles,
+									allow_free_text: true,
+									options: [
+										{ id: "manual_rebase", label: "Resolve conflicts manually in worktree", recommended: true },
+										{ id: "keep_branch", label: "Keep branch for manual review", recommended: false },
+									],
+								},
+								pearls,
+								(id, dec) => conductor.emitEvent("decision:requested", { pearlId: id, decision: dec }),
+							);
+							return {
+								ok: false,
+								escalated: true,
+								conflicted: true,
+								conflictedFiles: result.conflictedFiles,
+								decision,
+							};
+						}
+						throw new Error(result.error || "Local integration failed");
+					}
+					if (result.cleaned) {
+						conductor.emitEvent("worktree:cleaned", { moleculeId });
+					}
+					const updated = await pearls.update(pearlId, {
+						status: "done",
+						acceptance_test: `Landed locally onto ${result.baseBranch} (${result.strategy}) at ${result.headSha?.slice(0, 8) || "HEAD"}`,
+					});
+					await pearls.addComment(
+						pearlId,
+						`Integrated branch \`${result.mergedBranch}\` locally onto \`${result.baseBranch}\` (${result.headSha?.slice(0, 8) || "HEAD"}).`,
+					);
+					conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+					if (pearl.parent) {
+						const parent = await pearls.get(pearl.parent).catch(() => null);
+						if (parent && parent.status !== "done") {
+							await conductor.tryAutoCloseContainer(parent).catch(() => {});
+						}
+					}
+					return { ...result, mode, status: "done" };
+				}
+
+				const prResult = worktrees.openPullRequest(moleculeId, {
+					title: args.title ? String(args.title) : pearl.title,
+					body: args.body ? String(args.body) : pearl.description,
+					baseBranch: args.baseBranch ? String(args.baseBranch) : status.baseBranch,
+					draft: Boolean(args.draft),
+					rebaseFirst: true,
+				});
+				if (!prResult.ok) {
+					if (prResult.conflicted) {
+						const decision = await requestHumanDecision(
+							pearlId,
+							{
+								question: `Rebase conflict while preparing PR for ${status.branch} onto ${prResult.baseBranch}.`,
+								context_refs: prResult.conflictedFiles,
+								allow_free_text: true,
+								options: [
+									{ id: "manual_rebase", label: "Resolve conflicts manually in worktree", recommended: true },
+									{ id: "keep_branch", label: "Keep branch for manual review", recommended: false },
+								],
+							},
+							pearls,
+							(id, dec) => conductor.emitEvent("decision:requested", { pearlId: id, decision: dec }),
+						);
+						return {
+							ok: false,
+							escalated: true,
+							conflicted: true,
+							conflictedFiles: prResult.conflictedFiles,
+							decision,
+						};
+					}
+					throw new Error(prResult.error || "Failed to open pull request");
+				}
+				const updated = await pearls.update(pearlId, {
+					status: pearl.status === "done" ? "done" : "review",
+					context: {
+						...(pearl.context || {}),
+						pr_url: prResult.prUrl,
+					},
+				});
+				await pearls.addComment(
+					pearlId,
+					`${prResult.alreadyExisted ? "Linked existing" : "Opened"} Pull Request: ${prResult.prUrl}`,
+				);
+				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+				return { ...prResult, mode, status: updated.status };
 			}
 
 			case "fail_work": {
