@@ -169,6 +169,53 @@ export const ConfigSchema = z.object({
 				.optional(),
 		})
 		.optional(),
+
+	triggers: z
+		.object({
+			enabled: z.boolean().default(false),
+			webhookSecret: z.string().optional(),
+			webhooks: z
+				.array(
+					z.object({
+						id: z.string(),
+						enabled: z.boolean().default(true),
+						source: z.enum(["github", "generic"]).default("github"),
+						event: z.string().default("issues"),
+						label: z.string().optional(),
+						formula: z.string(),
+						autonomyPreset: z
+							.enum([
+								"strict-review",
+								"trusted-local",
+								"lights-out-safe",
+								"remote-worker-sandboxed",
+							])
+							.optional(),
+						varsTemplate: z.record(z.string(), z.string()).optional(),
+					}),
+				)
+				.default([]),
+			schedules: z
+				.array(
+					z.object({
+						id: z.string(),
+						enabled: z.boolean().default(true),
+						cron: z.string(),
+						formula: z.string(),
+						autonomyPreset: z
+							.enum([
+								"strict-review",
+								"trusted-local",
+								"lights-out-safe",
+								"remote-worker-sandboxed",
+							])
+							.optional(),
+						vars: z.record(z.string(), z.string()).default({}),
+					}),
+				)
+				.default([]),
+		})
+		.optional(),
 });
 
 export type CitadelConfig = z.infer<typeof ConfigSchema>;

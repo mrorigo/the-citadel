@@ -1,12 +1,22 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import yaml from "js-yaml";
 import { slugify } from "./slug";
 import { minimatch } from "minimatch";
 import { logger } from "./logger";
 
-export type BrainKind = "concepts" | "decisions";
+export type BrainKind = "concepts" | "decisions" | "lessons";
+
+export interface RecordLessonOptions {
+	slug?: string;
+	title: string;
+	pearlId?: string;
+	rejectionFeedback: string;
+	resolutionNote?: string;
+	paths?: string[];
+	tags?: string[];
+}
 
 export interface BrainEntry {
 	id: string;
@@ -17,6 +27,12 @@ export interface BrainEntry {
 	tags: string[];
 	body: string;
 	filePath: string;
+	meta: Record<string, unknown>;
+	status?: string;
+	pearlId?: string | null;
+	date?: string;
+	promotedAt?: string;
+	raw: string;
 }
 
 export interface BrainQueryOptions {
@@ -76,10 +92,22 @@ export class BrainIndex {
 				title TEXT NOT NULL,
 				paths_json TEXT NOT NULL,
 				tags_json TEXT NOT NULL,
+				meta_json TEXT NOT NULL DEFAULT '{}',
+				raw TEXT NOT NULL DEFAULT '',
 				body TEXT NOT NULL,
 				file_path TEXT NOT NULL
 			)
 		`);
+		try {
+			this.db.run(`ALTER TABLE brain_entries ADD COLUMN meta_json TEXT NOT NULL DEFAULT '{}'`);
+		} catch {
+			/* already exists */
+		}
+		try {
+			this.db.run(`ALTER TABLE brain_entries ADD COLUMN raw TEXT NOT NULL DEFAULT ''`);
+		} catch {
+			/* already exists */
+		}
 		this.db.run(`
 			CREATE VIRTUAL TABLE IF NOT EXISTS brain_fts USING fts5(
 				id UNINDEXED,
@@ -95,7 +123,7 @@ export class BrainIndex {
 		this.db.run("DELETE FROM brain_fts");
 
 		let count = 0;
-		for (const kind of ["concepts", "decisions"] as const) {
+		for (const kind of ["concepts", "decisions", "lessons"] as const) {
 			const dir = join(this.brainDir, kind);
 			if (!existsSync(dir)) continue;
 
@@ -115,9 +143,20 @@ export class BrainIndex {
 				const tags = Array.isArray(meta.tags) ? meta.tags.map(String) : [];
 
 				this.db.run(
-					`INSERT INTO brain_entries (id, kind, slug, title, paths_json, tags_json, body, file_path)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-					[id, kind, slug, title, JSON.stringify(paths), JSON.stringify(tags), body, filePath],
+					`INSERT INTO brain_entries (id, kind, slug, title, paths_json, tags_json, meta_json, raw, body, file_path)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+					[
+						id,
+						kind,
+						slug,
+						title,
+						JSON.stringify(paths),
+						JSON.stringify(tags),
+						JSON.stringify(meta),
+						raw,
+						body,
+						filePath,
+					],
 				);
 				this.db.run(
 					`INSERT INTO brain_fts (id, title, tags, body) VALUES (?, ?, ?, ?)`,
@@ -136,9 +175,17 @@ export class BrainIndex {
 		title: string;
 		paths_json: string;
 		tags_json: string;
+		meta_json?: string;
+		raw?: string;
 		body: string;
 		file_path: string;
 	}): BrainEntry {
+		let meta: Record<string, unknown> = {};
+		try {
+			meta = row.meta_json ? (JSON.parse(row.meta_json) as Record<string, unknown>) : {};
+		} catch {
+			meta = {};
+		}
 		return {
 			id: row.id,
 			kind: row.kind as BrainKind,
@@ -148,13 +195,37 @@ export class BrainIndex {
 			tags: JSON.parse(row.tags_json) as string[],
 			body: row.body,
 			filePath: row.file_path,
+			meta,
+			status: typeof meta.status === "string" ? meta.status : undefined,
+			pearlId: typeof meta.pearl_id === "string" ? meta.pearl_id : null,
+			date: typeof meta.date === "string" ? meta.date : undefined,
+			promotedAt: typeof meta.promoted_at === "string" ? meta.promoted_at : undefined,
+			raw: row.raw || "",
 		};
 	}
 
-	public listEntries(): BrainEntry[] {
+	public listEntries(options?: { includeLessons?: boolean }): BrainEntry[] {
+		this.syncFromDisk();
+		const sql = options?.includeLessons
+			? "SELECT * FROM brain_entries ORDER BY kind ASC, slug ASC"
+			: "SELECT * FROM brain_entries WHERE kind != 'lessons' ORDER BY kind ASC, slug ASC";
+		const rows = this.db.query(sql).all() as Array<{
+			id: string;
+			kind: string;
+			slug: string;
+			title: string;
+			paths_json: string;
+			tags_json: string;
+			body: string;
+			file_path: string;
+		}>;
+		return rows.map((r) => this.rowToEntry(r));
+	}
+
+	public listLessons(): BrainEntry[] {
 		this.syncFromDisk();
 		const rows = this.db
-			.query("SELECT * FROM brain_entries ORDER BY kind ASC, slug ASC")
+			.query("SELECT * FROM brain_entries WHERE kind = 'lessons' ORDER BY slug DESC")
 			.all() as Array<{
 			id: string;
 			kind: string;
@@ -278,6 +349,75 @@ ${opts.rationale ? `\n## Rationale\n${opts.rationale}\n` : ""}`;
 		writeFileSync(filePath, content, "utf-8");
 		this.syncFromDisk();
 		return filePath;
+	}
+
+	public recordLessonCandidate(opts: RecordLessonOptions): BrainEntry {
+		const lessonsDir = join(this.brainDir, "lessons");
+		mkdirSync(lessonsDir, { recursive: true });
+
+		const datePrefix = new Date().toISOString().slice(0, 10);
+		const slug = `${datePrefix}-${slugify(opts.slug || opts.title)}`;
+		const filePath = join(lessonsDir, `${slug}.md`);
+
+		const frontmatter = yaml.dump({
+			title: opts.title,
+			date: datePrefix,
+			status: "candidate",
+			pearl_id: opts.pearlId || null,
+			paths: opts.paths || [],
+			tags: opts.tags?.length ? opts.tags : ["lesson", "gatekeeper"],
+		});
+
+		const content = `---
+${frontmatter.trim()}
+---
+
+# ${opts.title}
+
+## What the Gatekeeper caught
+${opts.rejectionFeedback.trim()}
+${opts.resolutionNote ? `\n## Verified resolution\n${opts.resolutionNote.trim()}\n` : ""}`;
+
+		writeFileSync(filePath, content, "utf-8");
+		this.syncFromDisk();
+		return this.listLessons().find((e) => e.id === `lessons/${slug}`)!;
+	}
+
+	public promoteLesson(
+		slug: string,
+		targetKind: "concepts" | "decisions" = "concepts",
+		targetSlug?: string,
+	): BrainEntry | null {
+		const safeSlug = slugify(slug);
+		const srcPath = join(this.brainDir, "lessons", `${safeSlug}.md`);
+		if (!existsSync(srcPath)) return null;
+
+		const raw = readFileSync(srcPath, "utf-8");
+		const { meta, body } = parseFrontmatter(raw);
+		const nextMeta: Record<string, unknown> = {
+			...meta,
+			status: "promoted",
+			promoted_at: new Date().toISOString(),
+		};
+		const frontmatter = yaml.dump(nextMeta).trim();
+		const promotedContent = `---\n${frontmatter}\n---\n\n${body}\n`;
+
+		const destSlug = slugify(targetSlug || safeSlug);
+		const destDir = join(this.brainDir, targetKind);
+		mkdirSync(destDir, { recursive: true });
+		writeFileSync(join(destDir, `${destSlug}.md`), promotedContent, "utf-8");
+		unlinkSync(srcPath);
+		this.syncFromDisk();
+		return this.listEntries().find((e) => e.id === `${targetKind}/${destSlug}`) || null;
+	}
+
+	public dismissLesson(slug: string): boolean {
+		const safeSlug = slugify(slug);
+		const srcPath = join(this.brainDir, "lessons", `${safeSlug}.md`);
+		if (!existsSync(srcPath)) return false;
+		unlinkSync(srcPath);
+		this.syncFromDisk();
+		return true;
 	}
 
 	public close(): void {

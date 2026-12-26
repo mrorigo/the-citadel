@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-26
+
+### Added
+- **Compounding Brain Lesson Candidates (O4)**: Extended `BrainIndex` with isolated `.citadel/brain/lessons/` candidates (`recordLessonCandidate`, `listLessons`, `promoteLesson`, `dismissLesson`), full YAML frontmatter provenance indexing (`meta`, `status`, `pearlId`, `date`, `promotedAt`, `raw`), automatic candidate drafting on `approve_work` after a prior Gatekeeper rejection, and `POST /api/brain/lessons`, `POST /api/brain/lessons/:slug/promote`, `DELETE /api/brain/lessons/:slug`.
+- **Inbound Event & Schedule Triggers (O6)**: Added `triggers` config schema, `TriggerManager` (5-field cron matcher, per-minute deduplication, HMAC-SHA256 webhook verification, `varsTemplate` interpolation, `autonomyPreset` stamping, firing history), and `GET /api/triggers`, `POST /api/triggers/webhook/:source`, `POST /api/triggers/schedules/:id/run`.
+
 ## [0.19.0] - 2026-12-26
 
 ### Added

@@ -16,6 +16,7 @@ import { WorkQueue, getQueue } from "../core/queue";
 import { ChatOpsManager } from "../services/chatops/manager";
 import { Conductor, type ConductorEvent } from "../services/conductor";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
+import { TriggerManager } from "../services/trigger-manager";
 import { WorkflowEngine, getWorkflowEngine } from "../services/workflow-engine";
 import { WorktreeManager } from "../services/worktree-manager";
 import { parseMcpMode } from "./mcp-resources";
@@ -25,6 +26,7 @@ import {
 	handleChatOpsRoutes as dispatchChatOpsRoutes,
 	resolveInboundDecision,
 } from "./routes/chatops";
+import { handleTriggerRoutes as dispatchTriggerRoutes } from "./routes/triggers";
 import { handlePearlRoutes as dispatchPearlRoutes } from "./routes/pearls";
 import {
 	handleProjectRoutes as dispatchProjectRoutes,
@@ -88,6 +90,7 @@ export class DaemonServer {
 	private projectRegistry: ProjectRegistry;
 	private runnerHub: RunnerHub;
 	private chatOps: ChatOpsManager;
+	private triggerManager: TriggerManager;
 	private workspaceManager: WorkspaceManager;
 	private activeProjectId: string | null;
 	private onProjectSwitch?: (projectPath: string) => Promise<ProjectContextBundle>;
@@ -123,6 +126,11 @@ export class DaemonServer {
 			});
 		this.conductor.setRunnerHub(this.runnerHub, () => this.url);
 		this.chatOps = new ChatOpsManager();
+		this.triggerManager = new TriggerManager({
+			workflowEngine: this.workflowEngine,
+			pearls: this.pearls,
+			conductor: this.conductor,
+		});
 		this.onProjectSwitch = options.onProjectSwitch;
 		this.brainRootDir = options.brainRootDir || process.cwd();
 		const initialActivityStore = new ActivityStore(
@@ -178,6 +186,7 @@ export class DaemonServer {
 			workflowEngine: this.workflowEngine,
 			worktrees: this.worktrees,
 			getWorktrees: () => this.worktrees,
+			getBrainRootDir: () => this.brainRootDir,
 			workspaceManager: this.workspaceManager,
 			runnerHub: this.runnerHub,
 			getActiveWorkspaceId: () => this.activeProjectId,
@@ -438,6 +447,15 @@ export class DaemonServer {
 					path,
 					method,
 				)) ??
+				(await dispatchTriggerRoutes(
+					{
+						triggerManager: this.triggerManager,
+						json: (data, status) => this.json(data, status),
+					},
+					req,
+					path,
+					method,
+				)) ??
 				(await this.handlePearlRoutes(req, url, path, method)) ??
 				(await this.handleWorkflowRoutes(req, path, method)) ??
 				(await this.handleBrainAndFormulaRoutes(req, path, method));
@@ -600,6 +618,7 @@ export class DaemonServer {
 				this.chatOps.configure(cfg.notifications, (reply) =>
 					resolveInboundDecision(this.pearls, this.conductor, reply),
 				);
+				this.triggerManager.configure(cfg.triggers);
 			})
 			.catch(() => {});
 
@@ -755,6 +774,7 @@ export class DaemonServer {
 	public stop(): void {
 		void this.workspaceManager.stopAll();
 		this.chatOps.stop();
+		this.triggerManager.stop();
 		this.runnerHub.stop();
 		if (this.eventListener) {
 			this.conductor.off("event", this.eventListener);

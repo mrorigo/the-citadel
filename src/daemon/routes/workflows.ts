@@ -128,13 +128,84 @@ export async function handleBrainAndFormulaRoutes(
 	if (method === "GET" && path === "/api/brain") {
 		const brain = new BrainIndex(ctx.brainRootDir);
 		try {
-			return ctx.json({ entries: brain.listEntries() });
+			return ctx.json({
+				entries: brain.listEntries(),
+				lessons: brain.listLessons(),
+			});
 		} finally {
 			brain.close();
 		}
 	}
 
-	const brainMatch = path.match(/^\/api\/brain\/(concepts|decisions)\/([^/]+)$/);
+	if (method === "POST" && path === "/api/brain/lessons") {
+		const body = (await req.json()) as {
+			title?: string;
+			slug?: string;
+			pearlId?: string;
+			rejectionFeedback?: string;
+			resolutionNote?: string;
+			paths?: string[];
+			tags?: string[];
+		};
+		if (!body.title?.trim() || !body.rejectionFeedback?.trim()) {
+			return ctx.json({ error: "Missing required fields: title, rejectionFeedback" }, 400);
+		}
+		const brain = new BrainIndex(ctx.brainRootDir);
+		try {
+			const lesson = brain.recordLessonCandidate({
+				title: body.title.trim(),
+				slug: body.slug?.trim(),
+				pearlId: body.pearlId,
+				rejectionFeedback: body.rejectionFeedback.trim(),
+				resolutionNote: body.resolutionNote?.trim(),
+				paths: body.paths,
+				tags: body.tags,
+			});
+			return ctx.json({ lesson }, 201);
+		} finally {
+			brain.close();
+		}
+	}
+
+	const promoteLessonMatch = path.match(/^\/api\/brain\/lessons\/([^/]+)\/promote$/);
+	if (method === "POST" && promoteLessonMatch?.[1]) {
+		const slug = decodeURIComponent(promoteLessonMatch[1]);
+		if (!FORMULA_NAME_REGEX.test(slug)) {
+			return ctx.json({ error: "Invalid lesson slug" }, 400);
+		}
+		const body = (await req.json().catch(() => ({}))) as {
+			targetKind?: "concepts" | "decisions";
+			targetSlug?: string;
+		};
+		const targetKind = body.targetKind === "decisions" ? "decisions" : "concepts";
+		const brain = new BrainIndex(ctx.brainRootDir);
+		try {
+			const entry = brain.promoteLesson(slug, targetKind, body.targetSlug);
+			if (!entry) {
+				return ctx.json({ error: `Lesson candidate not found: ${slug}` }, 404);
+			}
+			return ctx.json({ promoted: true, entry });
+		} finally {
+			brain.close();
+		}
+	}
+
+	const deleteLessonMatch = path.match(/^\/api\/brain\/lessons\/([^/]+)$/);
+	if (method === "DELETE" && deleteLessonMatch?.[1]) {
+		const slug = decodeURIComponent(deleteLessonMatch[1]);
+		if (!FORMULA_NAME_REGEX.test(slug)) {
+			return ctx.json({ error: "Invalid lesson slug" }, 400);
+		}
+		const brain = new BrainIndex(ctx.brainRootDir);
+		try {
+			const dismissed = brain.dismissLesson(slug);
+			return ctx.json({ dismissed, slug }, dismissed ? 200 : 404);
+		} finally {
+			brain.close();
+		}
+	}
+
+	const brainMatch = path.match(/^\/api\/brain\/(concepts|decisions|lessons)\/([^/]+)$/);
 	if (method === "PUT" && brainMatch?.[1] && brainMatch[2]) {
 		const kind = brainMatch[1] as BrainKind;
 		const slug = decodeURIComponent(brainMatch[2]);

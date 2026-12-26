@@ -1,5 +1,6 @@
 import { getConfig } from "../config";
 import { evaluateAutonomyPolicy } from "../core/autonomy";
+import { BrainIndex } from "../core/brain";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
@@ -32,6 +33,7 @@ export interface CitadelMcpDeps {
 	workflowEngine: WorkflowEngine;
 	worktrees?: WorktreeManager;
 	getWorktrees?: () => WorktreeManager | undefined;
+	getBrainRootDir?: () => string;
 	workspaceManager?: WorkspaceManager;
 	runnerHub?: RunnerHub;
 	getActiveWorkspaceId?: () => string | null;
@@ -539,6 +541,7 @@ export class CitadelMcpHandler {
 		pearls: PearlsClient;
 		workflowEngine: WorkflowEngine;
 		worktrees?: WorktreeManager;
+		brainRootDir?: string;
 	}> {
 		if (workspaceHint && this.deps.workspaceManager) {
 			const resolvedId = this.deps.workspaceManager.resolveId(workspaceHint);
@@ -551,6 +554,7 @@ export class CitadelMcpHandler {
 				pearls: ctx.pearls,
 				workflowEngine: ctx.workflowEngine,
 				worktrees: ctx.worktrees,
+				brainRootDir: ctx.brainRootDir,
 			};
 		}
 		return {
@@ -558,6 +562,7 @@ export class CitadelMcpHandler {
 			pearls: this.deps.pearls,
 			workflowEngine: this.deps.workflowEngine,
 			worktrees: this.deps.getWorktrees?.() ?? this.deps.worktrees,
+			brainRootDir: this.deps.getBrainRootDir?.(),
 		};
 	}
 
@@ -622,7 +627,7 @@ export class CitadelMcpHandler {
 		}
 
 		const scoped = await this.resolveScopedDeps(workspaceHint);
-		const { pearls, conductor, workflowEngine, worktrees } = scoped;
+		const { pearls, conductor, workflowEngine, worktrees, brainRootDir } = scoped;
 
 		if (name === "resolve_decision") {
 			const pearlId = String(args.pearlId || "");
@@ -1089,8 +1094,36 @@ export class CitadelMcpHandler {
 					acceptance_test: note,
 				});
 				await pearls.addComment(pearlId, `Approved: ${note}`);
+
+				// O4: Auto-draft a Brain lesson candidate when a ticket succeeds after Gatekeeper rejection
+				const rejectionCount = Number(current.context?.rejection_count || 0);
+				const lastFeedback =
+					typeof current.context?.last_rejection_feedback === "string"
+						? current.context.last_rejection_feedback
+						: "";
+				let lessonId: string | undefined;
+				if (rejectionCount > 0 && lastFeedback && brainRootDir) {
+					try {
+						const brain = new BrainIndex(brainRootDir);
+						try {
+							const lesson = brain.recordLessonCandidate({
+								title: `Lesson: ${current.title}`,
+								pearlId,
+								rejectionFeedback: lastFeedback,
+								resolutionNote: note,
+								tags: ["lesson", "gatekeeper", ...(current.labels || []).filter((l) => !l.startsWith("step:") && !l.startsWith("formula:"))],
+							});
+							lessonId = lesson.id;
+						} finally {
+							brain.close();
+						}
+					} catch (err) {
+						logger.warn(`[Brain] Failed to record lesson candidate for ${pearlId}: ${String(err)}`);
+					}
+				}
+
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
-				return { status: "done", pearl: updated };
+				return { status: "done", pearl: updated, ...(lessonId ? { lessonCandidate: lessonId } : {}) };
 			}
 
 			case "reject_work": {
@@ -1106,6 +1139,11 @@ export class CitadelMcpHandler {
 					// Use default when config not loaded
 				}
 
+				const prevHistory = Array.isArray(existingCtx.rejection_history)
+					? [...(existingCtx.rejection_history as string[])]
+					: [];
+				prevHistory.push(feedback);
+
 				if (nextRejections >= maxRejections) {
 					const updated = await pearls.update(pearlId, {
 						status: "needs_human",
@@ -1113,6 +1151,8 @@ export class CitadelMcpHandler {
 						context: {
 							...existingCtx,
 							rejection_count: nextRejections,
+							last_rejection_feedback: feedback,
+							rejection_history: prevHistory,
 							pending_decision: {
 								question: `Gatekeeper rejected this ticket ${nextRejections} times. Latest feedback: ${feedback}`,
 								options: [
@@ -1133,7 +1173,12 @@ export class CitadelMcpHandler {
 
 				const updated = await pearls.update(pearlId, {
 					status: "open",
-					context: { ...existingCtx, rejection_count: nextRejections },
+					context: {
+						...existingCtx,
+						rejection_count: nextRejections,
+						last_rejection_feedback: feedback,
+						rejection_history: prevHistory,
+					},
 				});
 				await pearls.addComment(pearlId, `Rejected by Gatekeeper (${nextRejections}/${maxRejections}): ${feedback}`);
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
