@@ -256,6 +256,12 @@ const MCP_TOOLS = [
 			properties: {
 				title: { type: "string" },
 				description: { type: "string" },
+				isolation: { type: "string", enum: ["worktree", "none"] },
+				autonomyPreset: {
+					type: "string",
+					enum: ["strict-review", "trusted-local", "lights-out-safe", "remote-worker-sandboxed"],
+				},
+				appendIntegrateStep: { type: "boolean" },
 				tickets: {
 					type: "array",
 					minItems: 1,
@@ -265,9 +271,27 @@ const MCP_TOOLS = [
 						properties: {
 							key: { type: "string" },
 							title: { type: "string" },
+							description: { type: "string" },
 							formula: { type: "string" },
+							assignee: { type: "string" },
+							labels: { type: "array", items: { type: "string" } },
 							vars: { type: "object", additionalProperties: { type: "string" } },
 							dependsOn: { type: "array", items: { type: "string" } },
+							affectedFiles: { type: "array", items: { type: "string" } },
+							proofs: {
+								type: "array",
+								items: {
+									type: "object",
+									required: ["kind", "label"],
+									properties: {
+										kind: { type: "string", enum: ["command", "file", "pr", "manual"] },
+										label: { type: "string" },
+										command: { type: "string" },
+										path: { type: "string" },
+										required: { type: "boolean" },
+									},
+								},
+							},
 						},
 					},
 				},
@@ -1186,7 +1210,7 @@ export class CitadelMcpHandler {
 			}
 
 			case "create_goal": {
-				const runner = new GoalRunner(pearls, workflowEngine);
+				const runner = new GoalRunner(pearls, workflowEngine, worktrees);
 				const created = await runner.createGoal(args as unknown as CreateGoalRequest);
 				conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
 				return created;

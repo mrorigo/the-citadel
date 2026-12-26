@@ -118,11 +118,11 @@ export class WorkspaceManager {
 		const formulasDir = join(projectPath, ".citadel", "formulas");
 		const registry = new FormulaRegistry(formulasDir);
 		const workflowEngine = new WorkflowEngine(registry, pearls);
-		const goalRunner = new GoalRunner(pearls, workflowEngine);
 		const worktrees = new WorktreeManager({
 			repoRoot: projectPath,
 			basePort: config.worktree?.basePort,
 		});
+		const goalRunner = new GoalRunner(pearls, workflowEngine, worktrees);
 		const conductor = new Conductor(pearls, queue, config, undefined, undefined, worktrees);
 		conductor.setSelfMcpUrl(
 			`${this.options.getDaemonUrl()}/mcp?workspace=${encodeURIComponent(projectId)}`,

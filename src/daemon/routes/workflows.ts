@@ -76,6 +76,140 @@ export async function handleWorkflowRoutes(
 		return ctx.json(created, 201);
 	}
 
+	if (method === "POST" && path === "/api/goals/from-plan") {
+		const body = (await req.json()) as {
+			pearlId?: string;
+			plan?: Record<string, any>;
+			selectedKeys?: string[];
+			isolation?: "worktree" | "none";
+			autonomyPreset?:
+				| "strict-review"
+				| "trusted-local"
+				| "lights-out-safe"
+				| "remote-worker-sandboxed";
+			appendIntegrateStep?: boolean;
+			seedBrain?: boolean;
+			seedAgentsMd?: boolean;
+		};
+
+		let sourcePearl = null;
+		let plan = body.plan;
+		if (body.pearlId) {
+			sourcePearl = await ctx.pearls.get(body.pearlId);
+			if (!plan && sourcePearl.output && typeof sourcePearl.output === "object") {
+				plan = sourcePearl.output as Record<string, any>;
+			}
+		}
+
+		if (!plan || !Array.isArray(plan.tickets) || plan.tickets.length === 0) {
+			return ctx.json(
+				{ error: "Plan must contain a non-empty tickets array (from pearl output or request body)." },
+				400,
+			);
+		}
+
+		const selectedSet =
+			Array.isArray(body.selectedKeys) && body.selectedKeys.length > 0
+				? new Set(body.selectedKeys)
+				: null;
+
+		const rawTickets = (plan.tickets as Array<Record<string, any>>).filter(
+			(t) => !selectedSet || selectedSet.has(String(t.key)),
+		);
+		if (rawTickets.length === 0) {
+			return ctx.json({ error: "No tickets selected to launch." }, 400);
+		}
+		const includedKeys = new Set(rawTickets.map((t) => String(t.key)));
+
+		const tickets = rawTickets.map((t) => ({
+			key: String(t.key),
+			title: t.title ? String(t.title) : String(t.key),
+			description: t.description ? String(t.description) : undefined,
+			assignee: t.assignee ? String(t.assignee) : undefined,
+			labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
+			dependsOn: Array.isArray(t.dependsOn)
+				? t.dependsOn.map(String).filter((d) => includedKeys.has(d))
+				: undefined,
+			affectedFiles: Array.isArray(t.affected_files || t.affectedFiles)
+				? (t.affected_files || t.affectedFiles).map(String)
+				: undefined,
+			proofs: Array.isArray(t.proofs)
+				? t.proofs.map((p: any) =>
+						typeof p === "string"
+							? { kind: "command" as const, label: p, command: p, required: true }
+							: {
+									kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
+									label: String(p.label || p.command || "check"),
+									command: p.command ? String(p.command) : undefined,
+									path: p.path ? String(p.path) : undefined,
+									required: p.required !== false,
+								},
+					)
+				: undefined,
+		}));
+
+		// Optionally seed .citadel/brain/concepts/architecture.md
+		let seededBrainPath: string | undefined;
+		if (body.seedBrain !== false && typeof plan.architecture_md === "string" && plan.architecture_md.trim()) {
+			const brain = new BrainIndex(ctx.brainRootDir);
+			try {
+				const title = String(plan.title || sourcePearl?.title || "Architecture");
+				const md = plan.architecture_md.trim().startsWith("---")
+					? plan.architecture_md.trim()
+					: `---\ntitle: ${title} Architecture\ntags:\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${plan.architecture_md.trim()}\n`;
+				seededBrainPath = brain.writeEntry("concepts", "architecture", md);
+			} finally {
+				brain.close();
+			}
+		}
+
+		// Optionally append stack commands to AGENTS.md if commands are provided
+		let seededAgentsMd = false;
+		if (body.seedAgentsMd !== false && plan.commands && typeof plan.commands === "object") {
+			const cmds = plan.commands as Record<string, string>;
+			const cmdLines = Object.entries(cmds)
+				.filter(([, v]) => typeof v === "string" && v.trim())
+				.map(([k, v]) => `- **${k}**: \`${v.trim()}\``);
+			if (cmdLines.length > 0) {
+				const agentsPath = join(ctx.brainRootDir, "AGENTS.md");
+				const existing = existsSync(agentsPath) ? await readFile(agentsPath, "utf-8") : "# Project Guidelines\n";
+				if (!existing.includes("## Stack Commands")) {
+					const block = `\n## Stack Commands\n${cmdLines.join("\n")}\n`;
+					await writeFile(agentsPath, `${existing.trimEnd()}\n${block}`, "utf-8");
+					seededAgentsMd = true;
+				}
+			}
+		}
+
+		const created = await ctx.goalRunner.createGoal({
+			title: String(plan.title || sourcePearl?.title || "Generated Goal"),
+			description: typeof plan.summary === "string" ? plan.summary : undefined,
+			tickets,
+			isolation: body.isolation ?? "worktree",
+			autonomyPreset: body.autonomyPreset,
+			appendIntegrateStep: body.appendIntegrateStep ?? (body.isolation ?? "worktree") === "worktree",
+		});
+
+		if (sourcePearl) {
+			const updated = await ctx.pearls.update(sourcePearl.id, {
+				status: "done",
+				context: {
+					...(sourcePearl.context || {}),
+					dispatched_goal_id: created.goalId,
+				},
+				acceptance_test: `Dispatched Goal ${created.goalId} (${Object.keys(created.ticketIds).length} tickets)`,
+			});
+			await ctx.pearls.addComment(
+				sourcePearl.id,
+				`Compiled plan into Goal \`${created.goalId}\` with ${Object.keys(created.ticketIds).length} tickets.`,
+			);
+			ctx.conductor.emitEvent("pearl:updated", { pearlId: sourcePearl.id, pearl: updated });
+		}
+
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
+		return ctx.json({ ...created, seededBrainPath, seededAgentsMd }, 201);
+	}
+
 	if (method === "POST" && path === "/api/molecules") {
 		const body = (await req.json()) as {
 			formula: string;

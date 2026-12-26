@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.21.0] - 2026-12-26
+
+### Added
+- **GoalRunner DAG Validation & Shared Worktrees**: Extended `GoalTicketSpec` (`description`, `assignee`, `labels`, `priority`, `proofs`, `affectedFiles`) and `CreateGoalRequest` (`isolation: "worktree" | "none"`, `autonomyPreset`, `appendIntegrateStep`), added `validateGoalDag()` cycle/reference checks, and wired `WorktreeManager` into `GoalRunner` across daemon, workspace manager, and MCP `create_goal`.
+- **Deterministic Plan-to-Goal Compilation (`POST /api/goals/from-plan`)**: Compiles structured architect plan output directly into a parallel Goal DAG with optional `.citadel/brain/concepts/architecture.md` and `AGENTS.md` stack command seeding, plus a default on-demand read-only `architect` role in starter/onboarding configs.
+
 ## [0.20.0] - 2026-12-26
 
 ### Added

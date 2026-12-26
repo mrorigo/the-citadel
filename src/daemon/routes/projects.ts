@@ -85,6 +85,17 @@ async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Recor
 				maxWorkers: 1,
 				maxRetries: 2,
 			},
+			architect: {
+				provider,
+				model: defaultModel,
+				kind: "worker",
+				readOnly: true,
+				runtime: workerRuntime,
+				...(isAcp ? { acpPreset: preset } : {}),
+				minWorkers: 0,
+				maxWorkers: 1,
+				maxRetries: 2,
+			},
 		};
 	}
 

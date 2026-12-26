@@ -114,8 +114,8 @@ export class DaemonServer {
 		this.pearls = options.pearls || options.conductor.getPearlsClient() || getPearls();
 		this.queue = options.queue || options.conductor.getQueueInstance() || getQueue();
 		this.workflowEngine = options.workflowEngine || getWorkflowEngine();
-		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine);
 		this.worktrees = options.worktrees;
+		this.goalRunner = new GoalRunner(this.pearls, this.workflowEngine, this.worktrees);
 		this.projectRegistry = options.projectRegistry || new ProjectRegistry();
 		this.runnerHub =
 			options.runnerHub ||
@@ -297,7 +297,7 @@ export class DaemonServer {
 				queue: bundle.queue,
 				activityStore,
 				workflowEngine: bundle.workflowEngine,
-				goalRunner: new GoalRunner(bundle.pearls, bundle.workflowEngine),
+				goalRunner: new GoalRunner(bundle.pearls, bundle.workflowEngine, bundle.worktrees),
 				worktrees: bundle.worktrees,
 				chatOps: new ChatOpsManager(),
 				formulasDir: bundle.formulasDir,
