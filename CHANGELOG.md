@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-26
+
+### Added
+- **First-Run Onboarding & Smoke-Test API (O3)**: Enhanced `POST /api/projects/:id/init` with optional `{ agentPreset, model, autonomyPreset, worktreeEnabled }` scaffolding (`.pearls/`, `.citadel/config.json`, `AGENTS.md`) and added `POST /api/onboarding/smoke-test` returning deterministic preflight checks (`git`, `pearls`, `config`, `worktree`, `runtime`).
+
+### Fixed
+- **Standalone Binary Packaging**: Switched `src/cli.ts` to statically import `package.json` so `bun build --compile` produces a self-contained native `citadel` sidecar binary without `/$bunfs/package.json` errors.
+
 ## [0.18.0] - 2026-12-25
 
 ### Added

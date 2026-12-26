@@ -67,6 +67,12 @@ bunx biome lint .
 # Unit tests
 bun test tests/unit/
 
+# Build JS distribution
+bun run build
+
+# Compile standalone native binary (used for desktop sidecar packaging)
+bun build ./src/cli.ts --compile --outfile ./dist/citadel
+
 # Integration tests (Daemon, ACP, MCP, Autonomy)
 bun test tests/integration/daemon_api.test.ts tests/integration/acp_runtime.test.ts tests/integration/mcp_decision_and_github_watcher.test.ts tests/integration/autonomy_policy.test.ts
 ```

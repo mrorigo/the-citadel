@@ -4,9 +4,105 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resetConfig } from "../../config";
 import { ConfigSchema } from "../../config/schema";
+import { AUTONOMY_PRESETS, type AutonomyPresetName } from "../../core/autonomy";
 import type { ProjectRegistry } from "../../core/projects";
 import type { Conductor } from "../../services/conductor";
+import { detectBestStarterConfig } from "../../services/doctor";
 import type { WorkspaceManager } from "../workspace-manager";
+
+interface OnboardingInitOptions {
+	agentPreset?: "claude-code" | "codex" | "opencode" | "gemini" | "ollama" | "anthropic" | "openai";
+	model?: string;
+	autonomyPreset?: AutonomyPresetName;
+	worktreeEnabled?: boolean;
+}
+
+async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Record<string, unknown>> {
+	const starter = await detectBestStarterConfig();
+	const cfg = structuredClone(starter.config) as Record<string, any>;
+
+	if (opts.agentPreset) {
+		const preset = opts.agentPreset;
+		const isAcp =
+			preset === "claude-code" ||
+			preset === "codex" ||
+			preset === "opencode" ||
+			preset === "gemini";
+		const provider =
+			preset === "codex" || preset === "openai"
+				? "openai"
+				: preset === "ollama"
+					? "ollama"
+					: "anthropic";
+		const defaultModel =
+			opts.model?.trim() ||
+			(preset === "claude-code" || preset === "anthropic"
+				? "claude-sonnet-5-5"
+				: preset === "codex"
+					? "gpt-6-luna"
+					: preset === "openai"
+						? "gpt-4o"
+						: preset === "opencode"
+							? "opencode/big-pickle"
+							: preset === "gemini"
+								? "gemini-2.5-pro"
+								: "llama3:8b");
+
+		cfg.providers = cfg.providers || {};
+		if (provider === "anthropic" && !cfg.providers.anthropic) {
+			cfg.providers.anthropic = { apiKey: "${ANTHROPIC_API_KEY}" };
+		} else if (provider === "openai" && !cfg.providers.openai) {
+			cfg.providers.openai = { apiKey: "${OPENAI_API_KEY}" };
+		} else if (provider === "ollama" && !cfg.providers.ollama) {
+			cfg.providers.ollama = { baseURL: "http://127.0.0.1:11434/v1", apiKey: "ollama" };
+		}
+
+		const workerRuntime = isAcp ? "acp" : "ai-sdk";
+		cfg.agents = {
+			worker: {
+				provider,
+				model: defaultModel,
+				runtime: workerRuntime,
+				...(isAcp ? { acpPreset: preset } : {}),
+				minWorkers: 1,
+				maxWorkers: 3,
+				maxRetries: 3,
+			},
+			gatekeeper: {
+				provider,
+				model: defaultModel,
+				runtime: workerRuntime,
+				...(isAcp ? { acpPreset: preset } : {}),
+				minWorkers: 1,
+				maxWorkers: 1,
+			},
+			integrator: {
+				provider,
+				model: defaultModel,
+				runtime: workerRuntime,
+				...(isAcp ? { acpPreset: preset } : {}),
+				minWorkers: 0,
+				maxWorkers: 1,
+				maxRetries: 2,
+			},
+		};
+	}
+
+	if (opts.autonomyPreset && AUTONOMY_PRESETS[opts.autonomyPreset]) {
+		cfg.autonomy = {
+			preset: opts.autonomyPreset,
+			...AUTONOMY_PRESETS[opts.autonomyPreset].policy,
+		};
+	}
+
+	if (typeof opts.worktreeEnabled === "boolean") {
+		cfg.worktree = { ...(cfg.worktree || {}), enabled: opts.worktreeEnabled };
+	} else if (!cfg.worktree) {
+		cfg.worktree = { enabled: true };
+	}
+
+	return cfg;
+}
 
 export interface ProjectRouteContext {
 	projectRegistry: ProjectRegistry;
@@ -79,8 +175,13 @@ export async function handleProjectRoutes(
 		if (!project) {
 			return ctx.json({ error: `Project not found: ${id}` }, 404);
 		}
+		const body = (await req.json().catch(() => ({}))) as OnboardingInitOptions;
+		const hasCustomChoices = Boolean(
+			body.agentPreset || body.autonomyPreset || typeof body.worktreeEnabled === "boolean",
+		);
 		const bootstrapScript = process.env.CITADEL_BOOTSTRAP_SCRIPT;
-		if (bootstrapScript && existsSync(bootstrapScript)) {
+
+		if (bootstrapScript && existsSync(bootstrapScript) && !hasCustomChoices) {
 			const res = spawnSync("bash", [bootstrapScript, project.path, "none"], {
 				encoding: "utf-8",
 			});
@@ -92,17 +193,36 @@ export async function handleProjectRoutes(
 			}
 		} else {
 			await mkdir(join(project.path, ".citadel", "formulas"), { recursive: true });
-			const res = spawnSync("prl", ["init"], {
-				cwd: project.path,
-				encoding: "utf-8",
-			});
-			if (res.status !== 0) {
-				return ctx.json(
-					{ error: (res.stderr || res.stdout || "prl init failed").trim() },
-					500,
+			if (!existsSync(join(project.path, ".pearls"))) {
+				const res = spawnSync("prl", ["init"], {
+					cwd: project.path,
+					encoding: "utf-8",
+				});
+				if (res.status !== 0) {
+					return ctx.json(
+						{ error: (res.stderr || res.stdout || "prl init failed").trim() },
+						500,
+					);
+				}
+			}
+
+			const configPath = join(project.path, ".citadel", "config.json");
+			if (!existsSync(configPath) || hasCustomChoices) {
+				const cfg = await buildOnboardingConfig(body);
+				await writeFile(configPath, `${JSON.stringify(cfg, null, 2)}\n`, "utf-8");
+			}
+
+			const agentsMdPath = join(project.path, "AGENTS.md");
+			if (!existsSync(agentsMdPath)) {
+				await writeFile(
+					agentsMdPath,
+					`# Project Guidelines\n\n- Keep changes small, atomic, and well-tested.\n- Run project tests and typechecks before calling \`submit_work\`.\n`,
+					"utf-8",
 				);
 			}
 		}
+
+		resetConfig();
 		await ctx.switchProjectContext(project.path, project.id);
 		return ctx.json({ initialized: true, project });
 	}
@@ -133,6 +253,131 @@ export async function handleSystemRoutes(
 	method: string,
 ): Promise<Response | null> {
 	const brainRootDir = ctx.getBrainRootDir();
+
+	if (method === "POST" && path === "/api/onboarding/smoke-test") {
+		const checks: Array<{
+			id: string;
+			label: string;
+			status: "pass" | "warn" | "fail";
+			detail: string;
+		}> = [];
+
+		// 1. Git repo + at least one commit
+		const gitHead = spawnSync("git", ["rev-parse", "--short", "HEAD"], {
+			cwd: brainRootDir,
+			encoding: "utf-8",
+		});
+		checks.push(
+			gitHead.status === 0
+				? { id: "git", label: "Git repository", status: "pass", detail: `HEAD at ${gitHead.stdout.trim()}` }
+				: {
+						id: "git",
+						label: "Git repository",
+						status: "fail",
+						detail: "Not a Git repo or no commits yet (run git init && git commit)",
+					},
+		);
+
+		// 2. Pearls CLI & ledger
+		const prlVer = spawnSync("prl", ["--version"], { cwd: brainRootDir, encoding: "utf-8" });
+		const hasPearlsDir = existsSync(join(brainRootDir, ".pearls"));
+		checks.push(
+			prlVer.status === 0 && hasPearlsDir
+				? { id: "pearls", label: "Pearls ledger (prl)", status: "pass", detail: prlVer.stdout.trim() || "Initialized" }
+				: {
+						id: "pearls",
+						label: "Pearls ledger (prl)",
+						status: "fail",
+						detail: prlVer.status !== 0 ? "prl binary not found on PATH" : ".pearls/ not initialized",
+					},
+		);
+
+		// 3. Config schema validation
+		const configPath = join(brainRootDir, ".citadel", "config.json");
+		let parsedConfig: ReturnType<typeof ConfigSchema.safeParse> | null = null;
+		if (!existsSync(configPath)) {
+			checks.push({
+				id: "config",
+				label: "Citadel configuration",
+				status: "fail",
+				detail: ".citadel/config.json not found",
+			});
+		} else {
+			try {
+				const raw = JSON.parse(await readFile(configPath, "utf-8"));
+				parsedConfig = ConfigSchema.safeParse(raw);
+				checks.push(
+					parsedConfig.success
+						? {
+								id: "config",
+								label: "Citadel configuration",
+								status: "pass",
+								detail: `${Object.keys(parsedConfig.data.agents).length} agent roles configured`,
+							}
+						: {
+								id: "config",
+								label: "Citadel configuration",
+								status: "fail",
+								detail: "Schema validation failed",
+							},
+				);
+			} catch (err) {
+				checks.push({
+					id: "config",
+					label: "Citadel configuration",
+					status: "fail",
+					detail: err instanceof Error ? err.message : "Invalid JSON",
+				});
+			}
+		}
+
+		// 4. Git worktree support
+		const wtList = spawnSync("git", ["worktree", "list"], { cwd: brainRootDir, encoding: "utf-8" });
+		checks.push(
+			wtList.status === 0
+				? {
+						id: "worktree",
+						label: "Git worktree isolation",
+						status: "pass",
+						detail: `${(wtList.stdout || "").trim().split("\n").filter(Boolean).length} worktree(s) detected`,
+					}
+				: {
+						id: "worktree",
+						label: "Git worktree isolation",
+						status: "warn",
+						detail: "git worktree list returned an error",
+					},
+		);
+
+		// 5. Primary worker runtime readiness
+		const worker = parsedConfig?.success ? parsedConfig.data.agents.worker : undefined;
+		if (worker?.runtime === "acp" && worker.acpPreset) {
+			const binMap: Record<string, string> = {
+				"claude-code": "claude",
+				codex: "codex",
+				opencode: "opencode",
+				gemini: "gemini",
+				"ollama-opencode": "ollama",
+			};
+			const bin = binMap[worker.acpPreset] || worker.acpPreset;
+			const hasBin = spawnSync("which", [bin], { stdio: "ignore" }).status === 0;
+			checks.push(
+				hasBin
+					? { id: "runtime", label: `Agent runtime (${worker.acpPreset})`, status: "pass", detail: `${bin} CLI available` }
+					: { id: "runtime", label: `Agent runtime (${worker.acpPreset})`, status: "warn", detail: `${bin} CLI not found on PATH` },
+			);
+		} else if (worker) {
+			checks.push({
+				id: "runtime",
+				label: `Agent runtime (${worker.provider})`,
+				status: "pass",
+				detail: `${worker.runtime || "ai-sdk"} · ${worker.model}`,
+			});
+		}
+
+		const ok = checks.every((c) => c.status !== "fail");
+		return ctx.json({ ok, checks });
+	}
 
 	if (method === "GET" && path === "/api/config") {
 		const configPath = join(brainRootDir, ".citadel", "config.json");

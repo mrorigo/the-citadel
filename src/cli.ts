@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import { startBridge } from "./bridge/index";
+import packageJson from "../package.json";
 import { loadConfig } from "./config";
 import { getFormulaRegistry } from "./core/formula";
 import { validateFormula } from "./core/formula-validator";
@@ -22,10 +23,6 @@ import { WorktreeManager } from "./services/worktree-manager";
 export { loadConfig, getPearls, getQueue, Conductor, getWorkflowEngine };
 
 // Read version from package.json
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const packageJson = JSON.parse(
-	readFileSync(join(__dirname, "../package.json"), "utf-8"),
-);
 const version = packageJson.version;
 
 export const program = new Command();
