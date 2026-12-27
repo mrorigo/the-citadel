@@ -241,25 +241,35 @@ async function handlePearlActionRoutes(
 		const isStuckDecision = pendingMeta?.source === "stuck_sweeper";
 
 		if (isStuckDecision && body.optionId === "reset") {
-			ctx.queue.resetPearl(id);
+			ctx.queue.clearSession(id);
+		ctx.queue.resetPearl(id);
 		} else if (isStuckDecision && body.optionId === "requeue") {
 			ctx.queue.requeue(id, "human_requeue");
 		}
 
+		const isRejectionEscalation = Number(existingContext.rejection_count || 0) > 0;
 		const nextStatus =
-			isStuckDecision && body.optionId === "abort" ? "needs_human" : "open";
+			isStuckDecision && body.optionId === "abort"
+				? "needs_human"
+				: isRejectionEscalation && body.optionId === "approve"
+					? "done"
+					: "open";
 		const removeLabels =
 			nextStatus === "needs_human"
 				? ["hitl", "hitl:decision", "escalation"]
-				: ["hitl", "hitl:decision", "escalation", "needs_human"];
+				: ["hitl", "hitl:decision", "escalation", "needs_human", "verify", "evaluator-incomplete"];
 
 		const updated = await ctx.pearls.update(id, {
 			status: nextStatus,
+			...(nextStatus === "done"
+				? { acceptance_test: `Approved by ${resolution.resolved_by} via Decision Card` }
+				: {}),
 			context: {
 				...existingContext,
 				pending_decision: null,
 				last_decision: resolution,
 				decisions: history,
+				...(body.optionId === "retry" ? { rejection_count: 0 } : {}),
 				...(isStuckDecision
 					? {
 							stale_recoveries: 0,
@@ -294,6 +304,9 @@ async function handlePearlActionRoutes(
 			}
 		}
 
+		if (nextStatus === "open") {
+			ctx.queue.clearSession(id);
+		}
 		ctx.conductor.emitEvent("decision:resolved", { pearlId: id, resolution });
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: id, pearl: updated });
 		return ctx.json({ pearl: updated, resolution });
@@ -339,6 +352,7 @@ async function handlePearlActionRoutes(
 		delete ctxObj.pending_decision;
 		delete ctxObj.rejection_count;
 		delete ctxObj.stale_recoveries;
+		ctx.queue.clearSession(id);
 		ctx.queue.resetPearl(id);
 		const updated = await ctx.pearls.update(id, {
 			status: "open",
@@ -398,6 +412,7 @@ async function handlePearlActionRoutes(
 			// optional body
 		}
 		const current = await ctx.pearls.get(id);
+		ctx.queue.clearSession(id);
 		const ticket = ctx.queue.requeue(id, body.reason);
 		if (!ticket) {
 			ctx.queue.enqueue(id, current.priority, current.assignee || "worker");

@@ -50,6 +50,7 @@ export interface RuntimeTelemetry {
 	role?: string;
 	runtime?: string;
 	model?: string;
+	effort?: ReasoningEffort;
 	lastTool?: string;
 	usage?: RuntimeUsageMetrics;
 	updatedAt: number;
@@ -75,6 +76,8 @@ export interface RuntimePermissionRequest {
 	options: Array<{ optionId: string; name: string; kind: string }>;
 }
 
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh";
+
 export interface RuntimeExecutionRequest {
 	pearl: Pearl;
 	role: AgentRole;
@@ -83,7 +86,7 @@ export interface RuntimeExecutionRequest {
 	workspacePath: string;
 	resumeSessionId?: string;
 	model?: string;
-	effort?: "low" | "medium" | "high";
+	effort?: ReasoningEffort;
 	mcpServers?: RuntimeMcpServerConfig[];
 	onUpdate?: (event: RuntimeUpdateEvent) => void;
 	onPermissionRequest?: (

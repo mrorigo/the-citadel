@@ -17,6 +17,72 @@ interface OnboardingInitOptions {
 	worktreeEnabled?: boolean;
 }
 
+const CITADEL_GITIGNORE_ENTRIES = [
+	".citadel/*.sqlite*",
+	".citadel/worktrees/",
+	".citadel/tool-results/",
+	".citadel/sessions/",
+	".env.worktree",
+];
+
+async function ensureCitadelGitignore(projectPath: string): Promise<void> {
+	const gitignorePath = join(projectPath, ".gitignore");
+	const existing = existsSync(gitignorePath) ? await readFile(gitignorePath, "utf-8") : "";
+	const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+	const missing = CITADEL_GITIGNORE_ENTRIES.filter((entry) => !existingLines.has(entry));
+	if (missing.length === 0) return;
+
+	const header = existing.includes("# Sisyphus Prime / The Citadel")
+		? ""
+		: `${existing.trim().length > 0 ? "\n\n" : ""}# Sisyphus Prime / The Citadel\n`;
+	const prefix = header || (existing.endsWith("\n") ? "" : "\n");
+	await writeFile(gitignorePath, `${existing}${prefix}${missing.join("\n")}\n`, "utf-8");
+}
+
+function ensureGitRepoWithCommit(projectPath: string): void {
+	if (!existsSync(join(projectPath, ".git"))) {
+		const initRes = spawnSync("git", ["init", "-b", "main"], {
+			cwd: projectPath,
+			encoding: "utf-8",
+		});
+		if (initRes.status !== 0) {
+			spawnSync("git", ["init"], { cwd: projectPath, encoding: "utf-8" });
+		}
+	}
+
+	const headCheck = spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], {
+		cwd: projectPath,
+	});
+	if (headCheck.status !== 0) {
+		// Stage existing starter files (e.g. SPEC.md, .gitignore) so worktrees inherit them
+		spawnSync("git", ["add", "-A"], { cwd: projectPath, encoding: "utf-8" });
+		const commitRes = spawnSync(
+			"git",
+			["commit", "--allow-empty", "-m", "chore: initial commit"],
+			{
+				cwd: projectPath,
+				encoding: "utf-8",
+			},
+		);
+		if (commitRes.status !== 0) {
+			spawnSync(
+				"git",
+				[
+					"-c",
+					"user.name=Sisyphus",
+					"-c",
+					"user.email=sisyphus@local",
+					"commit",
+					"--allow-empty",
+					"-m",
+					"chore: initial commit",
+				],
+				{ cwd: projectPath, encoding: "utf-8" },
+			);
+		}
+	}
+}
+
 async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Record<string, unknown>> {
 	const starter = await detectBestStarterConfig();
 	const cfg = structuredClone(starter.config) as Record<string, any>;
@@ -64,6 +130,7 @@ async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Recor
 				model: defaultModel,
 				runtime: workerRuntime,
 				...(isAcp ? { acpPreset: preset } : {}),
+				effort: "medium",
 				minWorkers: 1,
 				maxWorkers: 3,
 				maxRetries: 3,
@@ -73,6 +140,7 @@ async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Recor
 				model: defaultModel,
 				runtime: workerRuntime,
 				...(isAcp ? { acpPreset: preset } : {}),
+				effort: "medium",
 				minWorkers: 1,
 				maxWorkers: 1,
 			},
@@ -81,6 +149,7 @@ async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Recor
 				model: defaultModel,
 				runtime: workerRuntime,
 				...(isAcp ? { acpPreset: preset } : {}),
+				effort: "medium",
 				minWorkers: 0,
 				maxWorkers: 1,
 				maxRetries: 2,
@@ -92,6 +161,7 @@ async function buildOnboardingConfig(opts: OnboardingInitOptions): Promise<Recor
 				readOnly: true,
 				runtime: workerRuntime,
 				...(isAcp ? { acpPreset: preset } : {}),
+				effort: "high",
 				minWorkers: 0,
 				maxWorkers: 1,
 				maxRetries: 2,
@@ -203,6 +273,8 @@ export async function handleProjectRoutes(
 				);
 			}
 		} else {
+			await ensureCitadelGitignore(project.path);
+			ensureGitRepoWithCommit(project.path);
 			await mkdir(join(project.path, ".citadel", "formulas"), { recursive: true });
 			if (!existsSync(join(project.path, ".pearls"))) {
 				const res = spawnSync("prl", ["init"], {
@@ -234,6 +306,7 @@ export async function handleProjectRoutes(
 		}
 
 		resetConfig();
+		await ctx.workspaceManager?.unloadWorkspace(project.id);
 		await ctx.switchProjectContext(project.path, project.id);
 		return ctx.json({ initialized: true, project });
 	}
@@ -428,9 +501,22 @@ export async function handleSystemRoutes(
 	}
 
 	if (method === "GET" && path === "/api/health") {
+		let conductorStatus: Record<string, unknown>;
+		try {
+			conductorStatus = ctx.conductor.getStatus() as unknown as Record<string, unknown>;
+		} catch (err) {
+			conductorStatus = {
+				running: false,
+				activeWorkers: 0,
+				activeRuns: 0,
+				queue: { pending: 0, running: 0, completed: 0, failed: 0 },
+				degraded: true,
+				error: err instanceof Error ? err.message : String(err),
+			};
+		}
 		return ctx.json({
 			status: "ok",
-			conductor: ctx.conductor.getStatus(),
+			conductor: conductorStatus,
 			checks: ctx.getHealthChecks(),
 			timestamp: new Date().toISOString(),
 		});

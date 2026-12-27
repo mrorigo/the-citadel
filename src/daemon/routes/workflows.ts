@@ -101,9 +101,12 @@ export async function handleWorkflowRoutes(
 			}
 		}
 
-		if (!plan || !Array.isArray(plan.tickets) || plan.tickets.length === 0) {
+		const isRoadmapPlan =
+			plan && Array.isArray(plan.phases) && plan.phases.length > 0 && !Array.isArray(plan.tickets);
+
+		if (!plan || (!isRoadmapPlan && (!Array.isArray(plan.tickets) || plan.tickets.length === 0))) {
 			return ctx.json(
-				{ error: "Plan must contain a non-empty tickets array (from pearl output or request body)." },
+				{ error: "Plan must contain a non-empty tickets or phases array (from pearl output or request body)." },
 				400,
 			);
 		}
@@ -113,50 +116,25 @@ export async function handleWorkflowRoutes(
 				? new Set(body.selectedKeys)
 				: null;
 
-		const rawTickets = (plan.tickets as Array<Record<string, any>>).filter(
-			(t) => !selectedSet || selectedSet.has(String(t.key)),
-		);
-		if (rawTickets.length === 0) {
-			return ctx.json({ error: "No tickets selected to launch." }, 400);
-		}
-		const includedKeys = new Set(rawTickets.map((t) => String(t.key)));
+		const resolveTicketKey = (t: Record<string, any>, idx: number) =>
+			String(t.key || t.id || `t${idx + 1}`);
 
-		const tickets = rawTickets.map((t) => ({
-			key: String(t.key),
-			title: t.title ? String(t.title) : String(t.key),
-			description: t.description ? String(t.description) : undefined,
-			assignee: t.assignee ? String(t.assignee) : undefined,
-			labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
-			dependsOn: Array.isArray(t.dependsOn)
-				? t.dependsOn.map(String).filter((d) => includedKeys.has(d))
-				: undefined,
-			affectedFiles: Array.isArray(t.affected_files || t.affectedFiles)
-				? (t.affected_files || t.affectedFiles).map(String)
-				: undefined,
-			proofs: Array.isArray(t.proofs)
-				? t.proofs.map((p: any) =>
-						typeof p === "string"
-							? { kind: "command" as const, label: p, command: p, required: true }
-							: {
-									kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
-									label: String(p.label || p.command || "check"),
-									command: p.command ? String(p.command) : undefined,
-									path: p.path ? String(p.path) : undefined,
-									required: p.required !== false,
-								},
-					)
-				: undefined,
-		}));
+		const archMd =
+			typeof plan.architecture_md === "string" && plan.architecture_md.trim()
+				? plan.architecture_md.trim()
+				: typeof plan.analysis?.architecture === "string" && plan.analysis.architecture.trim()
+					? `# Architecture\n\n${plan.analysis.architecture.trim()}`
+					: "";
 
 		// Optionally seed .citadel/brain/concepts/architecture.md
 		let seededBrainPath: string | undefined;
-		if (body.seedBrain !== false && typeof plan.architecture_md === "string" && plan.architecture_md.trim()) {
+		if (body.seedBrain !== false && archMd) {
 			const brain = new BrainIndex(ctx.brainRootDir);
 			try {
-				const title = String(plan.title || sourcePearl?.title || "Architecture");
-				const md = plan.architecture_md.trim().startsWith("---")
-					? plan.architecture_md.trim()
-					: `---\ntitle: ${title} Architecture\ntags:\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${plan.architecture_md.trim()}\n`;
+				const title = String(plan.title || plan.goal || sourcePearl?.title || "Architecture");
+				const md = archMd.startsWith("---")
+					? archMd
+					: `---\ntitle: ${title} Architecture\ntags:\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${archMd}\n`;
 				seededBrainPath = brain.writeEntry("concepts", "architecture", md);
 			} finally {
 				brain.close();
@@ -180,6 +158,138 @@ export async function handleWorkflowRoutes(
 				}
 			}
 		}
+
+		if (isRoadmapPlan) {
+			const rawPhases = (plan.phases as Array<Record<string, any>>).filter(
+				(p, idx) => !selectedSet || selectedSet.has(resolveTicketKey(p, idx)),
+			);
+			if (rawPhases.length === 0) {
+				return ctx.json({ error: "No phases selected to launch." }, 400);
+			}
+			const includedPhaseKeys = new Set(rawPhases.map((p, idx) => resolveTicketKey(p, idx)));
+			const phases = rawPhases.map((p, idx) => {
+				const key = resolveTicketKey(p, idx);
+				const rawDeps = Array.isArray(p.dependsOn)
+					? p.dependsOn
+					: Array.isArray(p.depends_on)
+						? p.depends_on
+						: Array.isArray(p.needs)
+							? p.needs
+							: undefined;
+				const rawSections = Array.isArray(p.spec_sections)
+					? p.spec_sections
+					: Array.isArray(p.specSections)
+						? p.specSections
+						: undefined;
+				return {
+					key,
+					title: p.title ? String(p.title) : key,
+					scope: String(p.scope || p.description || p.title || key),
+					specSections: rawSections ? rawSections.map(String) : undefined,
+					dependsOn: rawDeps ? rawDeps.map(String).filter((d) => includedPhaseKeys.has(d)) : undefined,
+					exitCriteria:
+						typeof p.exit_criteria === "string"
+							? p.exit_criteria
+							: typeof p.exitCriteria === "string"
+								? p.exitCriteria
+								: undefined,
+				};
+			});
+
+			const created = await ctx.goalRunner.createStaggeredGoal({
+				title: String(plan.title || sourcePearl?.title || "Generated Roadmap"),
+				description: typeof plan.summary === "string" ? plan.summary : undefined,
+				specPath:
+					typeof sourcePearl?.context?.spec_path === "string" && sourcePearl.context.spec_path.trim()
+						? sourcePearl.context.spec_path.trim()
+						: "SPEC.md",
+				stack: typeof plan.stack === "string" ? plan.stack : undefined,
+				commands:
+					plan.commands && typeof plan.commands === "object"
+						? (plan.commands as Record<string, string>)
+						: undefined,
+				phases,
+				isolation: body.isolation ?? "worktree",
+				autonomyPreset: body.autonomyPreset,
+				appendIntegrateStep: body.appendIntegrateStep ?? (body.isolation ?? "worktree") === "worktree",
+			});
+
+			if (sourcePearl) {
+				const updated = await ctx.pearls.update(sourcePearl.id, {
+					status: "done",
+					context: {
+						...(sourcePearl.context || {}),
+						dispatched_goal_id: created.goalId,
+					},
+					acceptance_test: `Dispatched Staggered Goal ${created.goalId} (${phases.length} phases)`,
+				});
+				await ctx.pearls.addComment(
+					sourcePearl.id,
+					`Compiled roadmap into Staggered Goal \`${created.goalId}\` with ${phases.length} phases.`,
+				);
+				ctx.conductor.emitEvent("pearl:updated", { pearlId: sourcePearl.id, pearl: updated });
+			}
+
+			ctx.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
+			return ctx.json({ ...created, staggered: true, seededBrainPath, seededAgentsMd }, 201);
+		}
+
+		const rawTickets = (plan.tickets as Array<Record<string, any>>).filter(
+			(t, idx) => !selectedSet || selectedSet.has(resolveTicketKey(t, idx)),
+		);
+		if (rawTickets.length === 0) {
+			return ctx.json({ error: "No tickets selected to launch." }, 400);
+		}
+		const includedKeys = new Set(rawTickets.map((t, idx) => resolveTicketKey(t, idx)));
+
+		const tickets = rawTickets.map((t, idx) => {
+			const key = resolveTicketKey(t, idx);
+			const descFromSteps = Array.isArray(t.steps)
+				? t.steps.map((s: unknown) => `- ${String(s)}`).join("\n")
+				: undefined;
+			const rawProofs = Array.isArray(t.proofs)
+				? t.proofs
+				: Array.isArray(t.acceptance)
+					? t.acceptance
+					: undefined;
+			const rawFiles = Array.isArray(t.affected_files)
+				? t.affected_files
+				: Array.isArray(t.affectedFiles)
+					? t.affectedFiles
+					: Array.isArray(t.files)
+						? t.files
+						: undefined;
+			const rawDeps = Array.isArray(t.dependsOn)
+				? t.dependsOn
+				: Array.isArray(t.depends_on)
+					? t.depends_on
+					: Array.isArray(t.needs)
+						? t.needs
+						: undefined;
+
+			return {
+				key,
+				title: t.title ? String(t.title) : key,
+				description: t.description ? String(t.description) : descFromSteps,
+				assignee: t.assignee ? String(t.assignee) : undefined,
+				labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
+				dependsOn: rawDeps ? rawDeps.map(String).filter((d) => includedKeys.has(d)) : undefined,
+				affectedFiles: rawFiles ? rawFiles.map(String) : undefined,
+				proofs: rawProofs
+					? rawProofs.map((p: any) =>
+							typeof p === "string"
+								? { kind: "command" as const, label: p, command: p, required: true }
+								: {
+										kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
+										label: String(p.label || p.command || "check"),
+										command: p.command ? String(p.command) : undefined,
+										path: p.path ? String(p.path) : undefined,
+										required: p.required !== false,
+									},
+						)
+					: undefined,
+			};
+		});
 
 		const created = await ctx.goalRunner.createGoal({
 			title: String(plan.title || sourcePearl?.title || "Generated Goal"),
@@ -208,6 +318,105 @@ export async function handleWorkflowRoutes(
 
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
 		return ctx.json({ ...created, seededBrainPath, seededAgentsMd }, 201);
+	}
+
+	if (method === "POST" && path === "/api/goals/expand-phase") {
+		const body = (await req.json()) as {
+			pearlId?: string;
+			selectedKeys?: string[];
+		};
+		if (!body.pearlId) {
+			return ctx.json({ error: "Missing required field: pearlId" }, 400);
+		}
+		const sourcePearl = await ctx.pearls.get(body.pearlId);
+		const plan =
+			sourcePearl.output && typeof sourcePearl.output === "object"
+				? (sourcePearl.output as Record<string, any>)
+				: null;
+		if (!plan || !Array.isArray(plan.tickets) || plan.tickets.length === 0) {
+			return ctx.json({ error: "Phase plan pearl output must contain a non-empty tickets array." }, 400);
+		}
+
+		const selectedSet =
+			Array.isArray(body.selectedKeys) && body.selectedKeys.length > 0
+				? new Set(body.selectedKeys)
+				: null;
+		const resolveKey = (t: Record<string, any>, idx: number) => String(t.key || t.id || `t${idx + 1}`);
+		const rawTickets = (plan.tickets as Array<Record<string, any>>).filter(
+			(t, idx) => !selectedSet || selectedSet.has(resolveKey(t, idx)),
+		);
+		if (rawTickets.length === 0) {
+			return ctx.json({ error: "No tickets selected to launch." }, 400);
+		}
+		const includedKeys = new Set(rawTickets.map((t, idx) => resolveKey(t, idx)));
+		const tickets = rawTickets.map((t, idx) => {
+			const key = resolveKey(t, idx);
+			const descFromSteps = Array.isArray(t.steps)
+				? t.steps.map((s: unknown) => `- ${String(s)}`).join("\n")
+				: undefined;
+			const rawProofs = Array.isArray(t.proofs)
+				? t.proofs
+				: Array.isArray(t.acceptance)
+					? t.acceptance
+					: undefined;
+			const rawFiles = Array.isArray(t.affected_files)
+				? t.affected_files
+				: Array.isArray(t.affectedFiles)
+					? t.affectedFiles
+					: Array.isArray(t.files)
+						? t.files
+						: undefined;
+			const rawDeps = Array.isArray(t.dependsOn)
+				? t.dependsOn
+				: Array.isArray(t.depends_on)
+					? t.depends_on
+					: Array.isArray(t.needs)
+						? t.needs
+						: undefined;
+			return {
+				key,
+				title: t.title ? String(t.title) : key,
+				description: t.description ? String(t.description) : descFromSteps,
+				assignee: t.assignee ? String(t.assignee) : undefined,
+				labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
+				dependsOn: rawDeps ? rawDeps.map(String).filter((d) => includedKeys.has(d)) : undefined,
+				affectedFiles: rawFiles ? rawFiles.map(String) : undefined,
+				proofs: rawProofs
+					? rawProofs.map((p: any) =>
+							typeof p === "string"
+								? { kind: "command" as const, label: p, command: p, required: true }
+								: {
+										kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
+										label: String(p.label || p.command || "check"),
+										command: p.command ? String(p.command) : undefined,
+										path: p.path ? String(p.path) : undefined,
+										required: p.required !== false,
+									},
+						)
+					: undefined,
+			};
+		});
+
+		const expanded = await ctx.goalRunner.expandPhase({
+			planPearlId: sourcePearl.id,
+			tickets,
+		});
+
+		const updated = await ctx.pearls.update(sourcePearl.id, {
+			status: "done",
+			context: {
+				...(sourcePearl.context || {}),
+				dispatched_goal_id: expanded.gateId,
+			},
+			acceptance_test: `Expanded Phase ${expanded.phaseKey} (${Object.keys(expanded.ticketIds).length} tickets under ${expanded.gateId})`,
+		});
+		await ctx.pearls.addComment(
+			sourcePearl.id,
+			`Expanded Phase \`${expanded.phaseKey}\` into ${Object.keys(expanded.ticketIds).length} tickets under gate \`${expanded.gateId}\`.`,
+		);
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: sourcePearl.id, pearl: updated });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: expanded.gateId });
+		return ctx.json(expanded, 201);
 	}
 
 	if (method === "POST" && path === "/api/molecules") {
@@ -360,7 +569,15 @@ export async function handleBrainAndFormulaRoutes(
 	}
 
 	if (method === "GET" && path === "/api/worktrees") {
-		return ctx.json({ worktrees: ctx.worktrees ? ctx.worktrees.list() : [] });
+		let worktrees: unknown[] = [];
+		if (ctx.worktrees) {
+			try {
+				worktrees = ctx.worktrees.list();
+			} catch {
+				worktrees = [];
+			}
+		}
+		return ctx.json({ worktrees });
 	}
 
 	const worktreeStatusMatch = path.match(/^\/api\/worktrees\/([^/]+)\/status$/);

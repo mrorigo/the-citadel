@@ -37,7 +37,7 @@ export const ConfigSchema = z.object({
 			acpCommand: z.string().optional(),
 			acpArgs: z.array(z.string()).optional(),
 			acpEnv: z.record(z.string(), z.string()).optional(),
-			effort: z.enum(["low", "medium", "high"]).optional(),
+			effort: z.enum(["low", "medium", "high", "xhigh"]).optional(),
 			mcpTools: z.array(z.string()).optional(),
 			mcpResources: z.record(z.string(), z.array(z.string())).optional(),
 			minWorkers: z.number().default(1),

@@ -725,7 +725,7 @@ export class CitadelMcpHandler {
 				return { pearlId, action, ok: true };
 			}
 			if (action === "handover") {
-				queue.clearSession(pearlId);
+				conductor.getQueueInstance().clearSession(pearlId);
 				const pearl = await pearls.get(pearlId);
 				const comments = await pearls.listComments(pearlId).catch(() => []);
 				const recentComments = comments
@@ -855,6 +855,71 @@ export class CitadelMcpHandler {
 					throw new Error(evidenceCheck.reason || "Submission evidence check failed");
 				}
 				const current = await pearls.get(pearlId);
+
+				// Mechanically validate output against step output_schema if defined
+				const outputSchema = current.context?.output_schema as
+					| {
+							type?: string;
+							required?: string[];
+							properties?: Record<
+								string,
+								{
+									type?: string;
+									minItems?: number;
+									items?: { type?: string; required?: string[] };
+								}
+							>;
+					  }
+					| undefined;
+				if (outputSchema && outputSchema.type === "object") {
+					if (!output || typeof output !== "object" || Array.isArray(output)) {
+						throw new Error(
+							`Submitted output must be a JSON object matching output_schema (required fields: ${(outputSchema.required || []).join(", ")}).`,
+						);
+					}
+					const outRec = output as Record<string, unknown>;
+					const missingFields = (outputSchema.required || []).filter(
+						(k) => outRec[k] === undefined || outRec[k] === null || outRec[k] === "",
+					);
+					if (missingFields.length > 0) {
+						throw new Error(
+							`Submitted output is missing required fields: ${missingFields.join(", ")}. Include them in submit_work({ pearlId, summary, output: { ... } }).`,
+						);
+					}
+					if (outputSchema.properties) {
+						for (const [propKey, propDef] of Object.entries(outputSchema.properties)) {
+							const val = outRec[propKey];
+							if (propDef.type === "array" && val !== undefined) {
+								if (!Array.isArray(val)) {
+									throw new Error(`Submitted output.${propKey} must be an array.`);
+								}
+								if (propDef.minItems && val.length < propDef.minItems) {
+									throw new Error(
+										`Submitted output.${propKey} must have at least ${propDef.minItems} item(s).`,
+									);
+								}
+								if (propDef.items?.required?.length) {
+									for (let idx = 0; idx < val.length; idx++) {
+										const item = val[idx];
+										if (!item || typeof item !== "object") {
+											throw new Error(`Submitted output.${propKey}[${idx}] must be an object.`);
+										}
+										const itemRec = item as Record<string, unknown>;
+										const missingItemKeys = propDef.items.required.filter(
+											(rk) => itemRec[rk] === undefined || itemRec[rk] === null || itemRec[rk] === "",
+										);
+										if (missingItemKeys.length > 0) {
+											throw new Error(
+												`Submitted output.${propKey}[${idx}] is missing required field(s): ${missingItemKeys.join(", ")}.`,
+											);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+
 				if (current.status === "open") {
 					await pearls.update(pearlId, { status: "in_progress" });
 				}
@@ -1092,24 +1157,44 @@ export class CitadelMcpHandler {
 				const note = String(args.acceptance_test || args.note || "Approved via MCP");
 				const current = await pearls.get(pearlId);
 				const reqProofs = Array.isArray(current.context?.required_proofs)
-					? (current.context.required_proofs as Array<{ label: string; required?: boolean }>)
+					? (current.context.required_proofs as Array<{
+							kind?: string;
+							label: string;
+							command?: string;
+							required?: boolean;
+						}>)
 					: [];
 				const recordedProofs = Array.isArray(current.context?.proofs)
-					? (current.context.proofs as Array<{ label: string; status: string }>)
+					? (current.context.proofs as Array<{
+							label: string;
+							status: string;
+							command?: string;
+						}>)
 					: [];
-				const missing = reqProofs
+				const missingProofs = reqProofs
 					.filter((rp) => rp.required !== false)
-					.filter(
-						(rp) =>
-							!recordedProofs.some(
-								(p) => p.label.toLowerCase() === rp.label.toLowerCase() && p.status === "pass",
-							),
-					)
-					.map((rp) => rp.label);
+					.filter((rp) => {
+						const reqLabel = rp.label.trim().toLowerCase();
+						const reqCmd = rp.command?.trim();
+						return !recordedProofs.some((p) => {
+							if (p.status !== "pass") return false;
+							if (p.label.trim().toLowerCase() === reqLabel) return true;
+							if (reqCmd && typeof p.command === "string" && p.command.trim().includes(reqCmd)) {
+								return true;
+							}
+							return false;
+						});
+					});
 
-				if (missing.length > 0) {
+				if (missingProofs.length > 0) {
+					const hints = missingProofs
+						.map(
+							(rp) =>
+								`record_proof({ pearlId: "${pearlId}", kind: "${rp.kind || "command"}", label: "${rp.label}", status: "pass"${rp.command ? `, command: ${JSON.stringify(rp.command)}` : ""} })`,
+						)
+						.join("; ");
 					throw new Error(
-						`Cannot approve ${pearlId}: missing passing required proofs: ${missing.join(", ")}. Record them with record_proof first.`,
+						`Cannot approve ${pearlId}: missing passing required proofs: ${missingProofs.map((rp) => `"${rp.label}"`).join(", ")}. Call ${hints} using the exact label before calling approve_work.`,
 					);
 				}
 
@@ -1153,6 +1238,9 @@ export class CitadelMcpHandler {
 			case "reject_work": {
 				const pearlId = String(args.pearlId);
 				const feedback = String(args.feedback || "Rejected via MCP");
+				// Clear saved ACP session so the worker's retry starts with fresh context + Gatekeeper feedback
+				// instead of replaying a defeated conversation thread.
+				conductor.getQueueInstance().clearSession(pearlId);
 				const current = await pearls.get(pearlId);
 				const existingCtx = current.context || {};
 				const nextRejections = Number(existingCtx.rejection_count || 0) + 1;

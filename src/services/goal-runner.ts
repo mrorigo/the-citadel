@@ -26,6 +26,32 @@ export interface GoalTicketSpec {
 	affectedFiles?: string[];
 }
 
+export interface GoalPhaseSpec {
+	key: string;
+	title: string;
+	scope: string;
+	specSections?: string[];
+	dependsOn?: string[];
+	exitCriteria?: string;
+}
+
+export interface CreateStaggeredGoalRequest {
+	title: string;
+	description?: string;
+	specPath?: string;
+	stack?: string;
+	commands?: Record<string, string>;
+	phases: GoalPhaseSpec[];
+	isolation?: "worktree" | "none";
+	autonomyPreset?: AutonomyPresetName;
+	appendIntegrateStep?: boolean;
+}
+
+export interface ExpandPhaseRequest {
+	planPearlId: string;
+	tickets: GoalTicketSpec[];
+}
+
 export interface CreateGoalRequest {
 	title: string;
 	description?: string;
@@ -168,6 +194,7 @@ export class GoalRunner {
 		}
 
 		const ticketIds: Record<string, string> = {};
+		const cookingIds: string[] = [];
 		let workflowInitialized = false;
 
 		for (const spec of specs) {
@@ -206,7 +233,9 @@ export class GoalRunner {
 					taskContext.worktree_branch = worktreeRecord.branch;
 				}
 
-				const labels = Array.from(new Set([`goal:${slug}`, ...(spec.labels || [])]));
+				const labels = Array.from(
+					new Set([`goal:${slug}`, "molecule:cooking", ...(spec.labels || [])]),
+				);
 				const task = await this.pearls.create(spec.title || spec.key, {
 					parent: goal.id,
 					description: spec.description,
@@ -216,10 +245,11 @@ export class GoalRunner {
 					context: Object.keys(taskContext).length > 0 ? taskContext : undefined,
 				});
 				ticketIds[spec.key] = task.id;
+				cookingIds.push(task.id);
 			}
 		}
 
-		// Wire dependsOn links between tickets in the Goal
+		// Wire dependsOn links between tickets in the Goal before releasing them
 		for (const spec of specs) {
 			const childId = ticketIds[spec.key];
 			if (!childId || !spec.dependsOn?.length) continue;
@@ -230,6 +260,14 @@ export class GoalRunner {
 					await this.pearls.addDependency(childId, blockerId);
 				}
 			}
+		}
+
+		// Release cooked pearls so Conductor only sees them after all dependencies are wired
+		for (const childId of cookingIds) {
+			await this.pearls.update(childId, {
+				// @ts-expect-error remove_labels is supported by PearlsClient.update
+				remove_labels: ["molecule:cooking"],
+			});
 		}
 
 		logger.info(
@@ -248,6 +286,334 @@ export class GoalRunner {
 					}
 				: {}),
 		};
+	}
+
+	async createStaggeredGoal(req: CreateStaggeredGoalRequest): Promise<{
+		goalId: string;
+		phaseIds: Record<string, { planId: string; gateId: string }>;
+		ticketIds: Record<string, string>;
+		worktree?: { branch: string; path: string; port: number };
+	}> {
+		if (!req.title?.trim()) {
+			throw new Error("Goal title is required");
+		}
+		if (!Array.isArray(req.phases) || req.phases.length === 0) {
+			throw new Error("Staggered goal must include at least one phase");
+		}
+
+		// Validate phase DAG using the same cycle/key validator
+		validateGoalDag(
+			req.phases.map((p) => ({
+				key: p.key,
+				title: p.title,
+				dependsOn: p.dependsOn,
+			})),
+		);
+
+		const slug = req.title
+			.toLowerCase()
+			.replace(/[^a-z0-9]+/g, "-")
+			.replace(/^-+|-+$/g, "")
+			.slice(0, 40);
+
+		const goal = await this.pearls.create(req.title, {
+			type: "goal",
+			description: req.description,
+			labels: ["goal", `goal:${slug}`, "goal:staggered"],
+			context: {
+				...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
+				staggered: true,
+				spec_path: req.specPath || "SPEC.md",
+				stack: req.stack || "auto",
+				commands: req.commands || {},
+			},
+		});
+
+		let worktreeRecord: WorktreeRecord | undefined;
+		if (req.isolation === "worktree" && this.worktrees) {
+			worktreeRecord = this.worktrees.provision(goal.id, slug || "goal");
+			await this.pearls.update(goal.id, {
+				context: {
+					...(goal.context || {}),
+					worktree_branch: worktreeRecord.branch,
+					worktree_path: worktreeRecord.path,
+					worktree_port: worktreeRecord.port,
+				},
+			});
+		}
+
+		const phaseIds: Record<string, { planId: string; gateId: string }> = {};
+		const ticketIds: Record<string, string> = {};
+		const cookingIds: string[] = [];
+
+		const phaseOutputSchema = {
+			type: "object",
+			required: ["title", "summary", "tickets"],
+			properties: {
+				title: { type: "string" },
+				summary: { type: "string" },
+				tickets: {
+					type: "array",
+					minItems: 1,
+					items: {
+						type: "object",
+						required: ["key", "title", "description"],
+					},
+				},
+			},
+		};
+
+		const commandsHint =
+			req.commands && Object.keys(req.commands).length > 0
+				? Object.entries(req.commands)
+						.map(([k, v]) => `- ${k}: \`${v}\``)
+						.join("\n")
+				: "- Use the workspace test/typecheck/lint commands from AGENTS.md";
+
+		// 1. Create gate + plan pearl for each phase (marked molecule:cooking until deps are wired)
+		for (const phase of req.phases) {
+			const gate = await this.pearls.create(`Phase Gate: ${phase.title}`, {
+				type: "epic",
+				parent: goal.id,
+				description: `Tracks completion of all implementation tickets for phase **${phase.title}** (${phase.key}).${phase.exitCriteria ? `\n\nExit criteria: ${phase.exitCriteria}` : ""}`,
+				labels: [`goal:${slug}`, "phase:gate", "phase:awaiting-expansion", `phase:${phase.key}`],
+				context: {
+					phase_key: phase.key,
+					phase_title: phase.title,
+					worktree_molecule_id: goal.id,
+					...(worktreeRecord ? { worktree_branch: worktreeRecord.branch } : {}),
+					...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
+				},
+			});
+
+			const sectionsLine =
+				phase.specSections && phase.specSections.length > 0
+					? `- Relevant spec sections: ${phase.specSections.join(", ")}`
+					: "- Inspect the relevant sections of the spec file";
+
+			const planDesc = [
+				`Plan implementation tickets for **Phase ${phase.key}: ${phase.title}** (Goal: ${req.title}, stack: \`${req.stack || "auto"}\`).`,
+				"",
+				`- Spec file: \`${req.specPath || "SPEC.md"}\``,
+				sectionsLine,
+				`- Phase scope: ${phase.scope}`,
+				phase.exitCriteria ? `- Phase exit criteria: ${phase.exitCriteria}` : "",
+				"",
+				"## Instructions",
+				"- Inspect the **current worktree code** (built by earlier phases) and read ONLY the relevant spec sections in 200-300 line chunks (never run bare `cat SPEC.md`).",
+				"- Decompose this single phase into **3-8 small, surgical tickets**. Keep each ticket focused on **at most 1 subsystem / 1-4 files** so a worker finishes every requirement, edge case, and test cleanly in a single pass.",
+				"- Every ticket `description` must have 4-6 concrete bullets citing exact spec sections, types/functions, edge cases, and required unit/fixture tests.",
+				"- Include runnable command proofs on every ticket:",
+				commandsHint,
+				"- Call `submit_work` with `noChangesRequired: true` and `output` JSON `{ title, summary, tickets: [{ key, title, description, dependsOn, affected_files, proofs }] }`.",
+			]
+				.filter(Boolean)
+				.join("\n");
+
+			const planPearl = await this.pearls.create(`Plan Phase: ${phase.title}`, {
+				parent: goal.id,
+				assignee: "architect",
+				priority: 2,
+				description: planDesc,
+				labels: [
+					`goal:${slug}`,
+					"tag:planning",
+					"step:plan_phase",
+					`phase:${phase.key}`,
+					"molecule:cooking",
+				],
+				context: {
+					role: "architect",
+					phase_key: phase.key,
+					phase_title: phase.title,
+					phase_gate_id: gate.id,
+					goal_id: goal.id,
+					goal_slug: slug,
+					worktree_molecule_id: goal.id,
+					...(worktreeRecord ? { worktree_branch: worktreeRecord.branch } : {}),
+					...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
+					spec_path: req.specPath || "SPEC.md",
+					stack: req.stack || "auto",
+					commands: req.commands || {},
+					output_schema: phaseOutputSchema,
+				},
+			});
+
+			phaseIds[phase.key] = { planId: planPearl.id, gateId: gate.id };
+			ticketIds[`plan:${phase.key}`] = planPearl.id;
+			ticketIds[`gate:${phase.key}`] = gate.id;
+			cookingIds.push(planPearl.id);
+		}
+
+		// 2. Wire dependencies: gate depends on plan; plan depends on upstream phase gates
+		for (const phase of req.phases) {
+			const ids = phaseIds[phase.key];
+			if (!ids) continue;
+			await this.pearls.addDependency(ids.gateId, ids.planId);
+			for (const depKey of phase.dependsOn || []) {
+				const upstream = phaseIds[depKey];
+				if (upstream) {
+					await this.pearls.addDependency(ids.planId, upstream.gateId);
+				}
+			}
+		}
+
+		// 3. Optionally append final Integrate & PR step depending on all leaf phase gates
+		if (req.appendIntegrateStep && req.isolation === "worktree") {
+			const referenced = new Set<string>();
+			for (const p of req.phases) {
+				for (const d of p.dependsOn || []) referenced.add(d);
+			}
+			const leafGateIds = req.phases
+				.filter((p) => !referenced.has(p.key))
+				.map((p) => phaseIds[p.key]?.gateId)
+				.filter((id): id is string => Boolean(id));
+
+			const integratePearl = await this.pearls.create(`Integrate: ${req.title}`, {
+				parent: goal.id,
+				assignee: "integrator",
+				priority: 2,
+				description:
+					"Rebase the shared goal worktree branch against the base branch, verify tests pass, and land locally or open a Pull Request via `integrate_worktree`.",
+				labels: [`goal:${slug}`, "tag:git", "tag:pr", "molecule:cooking"],
+				context: {
+					role: "integrator",
+					worktree_molecule_id: goal.id,
+					...(worktreeRecord ? { worktree_branch: worktreeRecord.branch } : {}),
+					...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
+				},
+			});
+			for (const gateId of leafGateIds) {
+				await this.pearls.addDependency(integratePearl.id, gateId);
+			}
+			ticketIds.integrate = integratePearl.id;
+			cookingIds.push(integratePearl.id);
+		}
+
+		// 4. Release cooked pearls after all dependencies are wired
+		for (const childId of cookingIds) {
+			await this.pearls.update(childId, {
+				// @ts-expect-error remove_labels is supported by PearlsClient.update
+				remove_labels: ["molecule:cooking"],
+			});
+		}
+
+		logger.info(
+			`[GoalRunner] Created staggered goal ${goal.id} with ${req.phases.length} phases${worktreeRecord ? ` (worktree: ${worktreeRecord.branch})` : ""}`,
+		);
+		return {
+			goalId: goal.id,
+			phaseIds,
+			ticketIds,
+			...(worktreeRecord
+				? {
+						worktree: {
+							branch: worktreeRecord.branch,
+							path: worktreeRecord.path,
+							port: worktreeRecord.port,
+						},
+					}
+				: {}),
+		};
+	}
+
+	async expandPhase(req: ExpandPhaseRequest): Promise<{
+		goalId: string;
+		gateId: string;
+		phaseKey: string;
+		ticketIds: Record<string, string>;
+	}> {
+		if (!Array.isArray(req.tickets) || req.tickets.length === 0) {
+			throw new Error("Phase expansion must include at least one ticket");
+		}
+		const specs: GoalTicketSpec[] = req.tickets.map((t) => ({ ...t }));
+		validateGoalDag(specs);
+
+		const planPearl = await this.pearls.get(req.planPearlId);
+		const ctx = (planPearl.context || {}) as Record<string, unknown>;
+		const gateId = typeof ctx.phase_gate_id === "string" ? ctx.phase_gate_id : "";
+		const goalId =
+			(typeof ctx.goal_id === "string" && ctx.goal_id) ||
+			(typeof ctx.worktree_molecule_id === "string" && ctx.worktree_molecule_id) ||
+			planPearl.parent ||
+			"";
+		const phaseKey = typeof ctx.phase_key === "string" ? ctx.phase_key : planPearl.id;
+		const goalSlug = typeof ctx.goal_slug === "string" ? ctx.goal_slug : "goal";
+		const worktreeBranch = typeof ctx.worktree_branch === "string" ? ctx.worktree_branch : undefined;
+		const autonomyPreset =
+			typeof ctx.autonomy_preset === "string" ? (ctx.autonomy_preset as AutonomyPresetName) : undefined;
+
+		if (!gateId || !goalId) {
+			throw new Error(`Pearl ${req.planPearlId} is not a staggered phase plan (missing phase_gate_id).`);
+		}
+
+		const ticketIds: Record<string, string> = {};
+		const cookingIds: string[] = [];
+
+		for (const spec of specs) {
+			const taskContext: Record<string, unknown> = {
+				...(spec.vars || {}),
+				worktree_molecule_id: goalId,
+				phase_key: phaseKey,
+			};
+			if (autonomyPreset) taskContext.autonomy_preset = autonomyPreset;
+			if (spec.assignee) taskContext.role = spec.assignee;
+			if (worktreeBranch) taskContext.worktree_branch = worktreeBranch;
+			if (Array.isArray(spec.proofs) && spec.proofs.length > 0) {
+				taskContext.required_proofs = spec.proofs.map((p) => ({
+					kind: p.kind,
+					label: p.label,
+					command: p.command,
+					path: p.path,
+					required: p.required ?? true,
+				}));
+			}
+			if (Array.isArray(spec.affectedFiles) && spec.affectedFiles.length > 0) {
+				taskContext.affected_files = spec.affectedFiles;
+			}
+
+			const labels = Array.from(
+				new Set([`goal:${goalSlug}`, `phase:${phaseKey}`, "molecule:cooking", ...(spec.labels || [])]),
+			);
+			const task = await this.pearls.create(spec.title || spec.key, {
+				parent: gateId,
+				description: spec.description,
+				assignee: spec.assignee || "worker",
+				priority: spec.priority ?? 2,
+				labels,
+				context: taskContext,
+			});
+			ticketIds[spec.key] = task.id;
+			cookingIds.push(task.id);
+		}
+
+		for (const spec of specs) {
+			const childId = ticketIds[spec.key];
+			if (!childId || !spec.dependsOn?.length) continue;
+			for (const depKey of spec.dependsOn) {
+				const blockerId = ticketIds[depKey];
+				if (blockerId && blockerId !== childId) {
+					await this.pearls.addDependency(childId, blockerId);
+				}
+			}
+		}
+
+		// Release cooked child tickets and clear phase:awaiting-expansion on the gate
+		for (const childId of cookingIds) {
+			await this.pearls.update(childId, {
+				// @ts-expect-error remove_labels is supported by PearlsClient.update
+				remove_labels: ["molecule:cooking"],
+			});
+		}
+		await this.pearls.update(gateId, {
+			// @ts-expect-error remove_labels is supported by PearlsClient.update
+			remove_labels: ["phase:awaiting-expansion"],
+		});
+
+		logger.info(
+			`[GoalRunner] Expanded phase ${phaseKey} (gate ${gateId}) with ${specs.length} tickets on goal ${goalId}`,
+		);
+		return { goalId, gateId, phaseKey, ticketIds };
 	}
 
 	async listGoals(): Promise<GoalSummary[]> {

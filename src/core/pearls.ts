@@ -485,7 +485,7 @@ export class PearlsClient {
         const args = ["create", title];
         if (options.priority !== undefined) args.push("--priority", options.priority.toString());
         if (options.description) {
-            args.push("--description", options.description);
+            args.push(`--description=${options.description}`);
         }
         // Support initial assignee in CLI if possible, though we primarily use metadata
         if (options.assignee) {
@@ -589,11 +589,11 @@ export class PearlsClient {
         }
 
         if (changes.title) {
-            args.push("--title", changes.title);
+            args.push(`--title=${changes.title}`);
         }
 
         if (changes.description) {
-            args.push("--description", changes.description);
+            args.push(`--description=${changes.description}`);
         }
 
         const managedStatusLabels = new Set(["verify", "review", "needs_human"]);

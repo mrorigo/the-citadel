@@ -48,6 +48,35 @@ export function computeGitDelta(workspacePath: string, headBefore: string | null
 	return parts.join("\n\n");
 }
 
+const IGNORED_UNTRACKED_PREFIXES = [
+	"target/",
+	"node_modules/",
+	"dist/",
+	"build/",
+	".citadel/",
+	".pearls/",
+	"__pycache__/",
+	".venv/",
+	".pytest_cache/",
+	".mypy_cache/",
+	".ruff_cache/",
+	".next/",
+	".turbo/",
+	".cache/",
+];
+
+function filterMeaningfulGitStatus(porcelain: string): string[] {
+	return porcelain
+		.split("\n")
+		.map((line) => line.trimEnd())
+		.filter((line) => line.length >= 4)
+		.filter((line) => {
+			if (!line.startsWith("?? ")) return true;
+			const path = line.slice(3).trim().replace(/^"/, "").replace(/"$/, "");
+			return !IGNORED_UNTRACKED_PREFIXES.some((prefix) => path === prefix.slice(0, -1) || path.startsWith(prefix));
+		});
+}
+
 export function validateSubmissionEvidence(
 	evidence: ActiveRunEvidence | undefined,
 	submission: { summary?: string; output?: unknown; noChangesRequired?: boolean },
@@ -79,12 +108,22 @@ export function validateSubmissionEvidence(
 
 	if (evidence.headBefore) {
 		const headNow = captureGitHead(evidence.workspacePath);
-		const dirty = runGitRead(evidence.workspacePath, ["status", "--porcelain"]) || "";
-		if (headNow === evidence.headBefore && dirty.length === 0) {
+		const dirtyRaw = runGitRead(evidence.workspacePath, ["status", "--porcelain"]) || "";
+		const meaningfulDirty = filterMeaningfulGitStatus(dirtyRaw);
+
+		if (headNow === evidence.headBefore && evidence.toolCallsCount === 0) {
 			return {
 				ok: false,
 				reason:
-					"Submission rejected: no file changes or commits were detected in the workspace since this run started. Implement and commit the ticket changes before calling submit_work (or pass noChangesRequired: true with a detailed summary if no edits are genuinely needed).",
+					"Submission rejected: no workspace tool calls or commits were made in this run. Implement and verify the required changes in the worktree before calling submit_work.",
+			};
+		}
+
+		if (headNow === evidence.headBefore && meaningfulDirty.length === 0) {
+			return {
+				ok: false,
+				reason:
+					"Submission rejected: no meaningful source changes or commits were detected in the workspace since this run started (untracked build directories like target/ or node_modules/ do not count). Implement and commit the ticket changes before calling submit_work (or pass noChangesRequired: true with a detailed summary if no edits are genuinely needed).",
 			};
 		}
 	}

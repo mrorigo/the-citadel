@@ -114,6 +114,7 @@ export class ACPRuntime implements WorkerRuntime {
 	private resolveCommand(
 		model?: string,
 		workspacePath?: string,
+		effort?: string,
 	): {
 		command: string;
 		args: string[];
@@ -140,14 +141,14 @@ export class ACPRuntime implements WorkerRuntime {
 			modelAppliedViaCli = true;
 		}
 
+		const isCodex =
+			this.options.preset === "codex" || base.args.some((a) => a.includes("codex-acp"));
+
 		// When running codex-acp inside a Git worktree, `.git` points to the parent
 		// repo's `.git/worktrees/<name>` directory outside `cwd`. Grant Codex's
 		// workspace-write sandbox write access to that common `.git` dir so
 		// `git add` / `git commit` can create `index.lock` and update worktree refs.
-		if (
-			workspacePath &&
-			(this.options.preset === "codex" || base.args.some((a) => a.includes("codex-acp")))
-		) {
+		if (workspacePath && isCodex) {
 			const gitCommonDir = this.resolveWorktreeGitCommonDir(workspacePath);
 			if (gitCommonDir) {
 				base.args.push(
@@ -155,6 +156,11 @@ export class ACPRuntime implements WorkerRuntime {
 					`sandbox_workspace_write.writable_roots=${JSON.stringify([gitCommonDir])}`,
 				);
 			}
+		}
+
+		// Pass reasoning effort at launch time for Codex ACP as well as via session/set_config_option.
+		if (effort && isCodex) {
+			base.args.push("-c", `model_reasoning_effort=${JSON.stringify(effort)}`);
 		}
 
 		return { ...base, modelAppliedViaCli };
@@ -172,7 +178,7 @@ export class ACPRuntime implements WorkerRuntime {
 		if (this.options.target) {
 			target = this.options.target;
 		} else {
-			const resolved = this.resolveCommand(req.model, req.workspacePath);
+			const resolved = this.resolveCommand(req.model, req.workspacePath, req.effort);
 			const { command, args } = resolved;
 			modelAppliedViaCli = resolved.modelAppliedViaCli;
 			logger.info(`[ACPRuntime] Spawning ACP agent: ${command} ${args.join(" ")}`, {
@@ -236,20 +242,22 @@ export class ACPRuntime implements WorkerRuntime {
 							if (typeof text === "string" && text.trim()) textParts.push(text.trim());
 						}
 					}
-					// Skip noisy intermediate in_progress frames with no output text
-					if (update.status === "in_progress" && textParts.length === 0) {
-						return;
-					}
+					// Skip noisy intermediate frames with no output text, no path, and no terminal status
+					const status = update.status ?? undefined;
 					const locPath = Array.isArray(rawUpdate.locations)
 						? rawUpdate.locations[0]?.path
 						: undefined;
+					const isTerminalStatus = status === "completed" || status === "failed";
+					if (textParts.length === 0 && !locPath && !isTerminalStatus) {
+						return;
+					}
 					const summary =
 						textParts.join("\n").slice(0, 500) ||
-						(locPath ? `${update.status || "updated"}: ${locPath}` : update.status || "updated");
+						(locPath ? `${status || "updated"}: ${locPath}` : status || "completed");
 					req.onUpdate?.({
 						kind: "tool_result",
 						toolCallId: update.toolCallId,
-						status: update.status ?? undefined,
+						status,
 						content: summary,
 						raw: update,
 					});
@@ -431,15 +439,30 @@ export class ACPRuntime implements WorkerRuntime {
 				}
 
 				if (req.effort && activeSessionId) {
-					try {
-						await cx.request("session/set_config_option", {
-							sessionId: activeSessionId,
-							configId: "effort",
-							value: req.effort,
-						});
-					} catch (effortErr) {
-						logger.debug(
-							`[ACPRuntime] effort override (${req.effort}) not supported or failed: ${String(effortErr)}`,
+					const isCodex =
+						this.options.preset === "codex" ||
+						Boolean(this.options.args?.some((a) => a.includes("codex-acp")));
+					const candidateIds = isCodex
+						? ["reasoning_effort", "effort"]
+						: ["effort", "reasoning_effort"];
+					let applied = false;
+					let lastErr: unknown;
+					for (const configId of candidateIds) {
+						try {
+							await cx.request("session/set_config_option", {
+								sessionId: activeSessionId,
+								configId,
+								value: req.effort,
+							});
+							applied = true;
+							break;
+						} catch (effortErr) {
+							lastErr = effortErr;
+						}
+					}
+					if (!applied) {
+						logger.warn(
+							`[ACPRuntime] effort override (${req.effort}) not supported or failed: ${String(lastErr)}`,
 						);
 					}
 				}

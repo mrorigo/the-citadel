@@ -149,6 +149,9 @@ export class WorkflowEngine {
 				if (step.proofs?.length) {
 					finalContext.required_proofs = step.proofs;
 				}
+				if (step.output_schema) {
+					finalContext.output_schema = step.output_schema;
+				}
 
 				const pearl = await pearls.create(title, {
 					parent: rootPearl.id,
@@ -232,11 +235,16 @@ export class WorkflowEngine {
 			`[WorkflowEngine] Cooking complete. Molecule ID: ${rootPearl.id}`,
 		);
 
-		// Execute onMoleculeStart lifecycle hook
-		const config = getConfig();
-		if (config.hooks?.onMoleculeStart) {
+		// Execute onMoleculeStart lifecycle hook (if global config is loaded)
+		let onMoleculeStart: ((...args: any[]) => unknown) | undefined;
+		try {
+			onMoleculeStart = getConfig().hooks?.onMoleculeStart;
+		} catch {
+			// Isolated multi-workspace configs do not populate the global config singleton
+		}
+		if (onMoleculeStart) {
 			try {
-				await config.hooks.onMoleculeStart(rootPearl, formula, variables);
+				await onMoleculeStart(rootPearl, formula, variables);
 			} catch (err) {
 				console.error("[WorkflowEngine] Error in onMoleculeStart hook:", err);
 			}

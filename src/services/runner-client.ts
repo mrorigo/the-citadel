@@ -272,7 +272,7 @@ export class RunnerClient {
 			// 3. Execute agent locally with Citadel MCP injected
 			const runtime = this.buildRuntime(agentConfig);
 			const model = typeof agentConfig?.model === "string" ? agentConfig.model : undefined;
-			const effort = agentConfig?.effort as "low" | "medium" | "high" | undefined;
+			const effort = agentConfig?.effort as "low" | "medium" | "high" | "xhigh" | undefined;
 
 			const result = await runtime.execute(
 				{

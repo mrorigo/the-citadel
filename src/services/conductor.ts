@@ -154,21 +154,43 @@ export class Conductor extends EventEmitter {
 							}
 
 							// Resolve isolated worktree path if formula/config requests worktree isolation
-							let workspacePath = process.cwd();
+							let workspacePath = this.worktrees?.getRepoRoot() || process.cwd();
 							const formulaLabel = pearl.labels?.find((l) => l.startsWith("formula:"));
 							const formulaName = formulaLabel?.split(":")[1];
 							const formula = formulaName ? getFormulaRegistry().get(formulaName) : undefined;
+							const isPlanningLabel = (pearl.labels || []).some(
+								(l) =>
+									l === "tag:planning" ||
+									l === "formula:prd_to_goal" ||
+									l === "formula:prd_to_roadmap" ||
+									l === "step:plan" ||
+									l === "step:plan_phase" ||
+									l === "step:analyze_prd",
+							);
+							const isReadOnlyRoleEarly =
+								this.config.agents[role]?.readOnly === true || isPlanningLabel;
+							const explicitNoIsolation = formula?.isolation === "none";
+							const worktreeMoleculeId =
+								(typeof pearl.context?.worktree_molecule_id === "string" &&
+									pearl.context.worktree_molecule_id) ||
+								pearl.parent ||
+								pearl.id;
+							const existingSharedWt = this.worktrees?.get(worktreeMoleculeId);
 							const needsWorktree =
-								formula?.isolation === "worktree" || this.config.worktree?.enabled === true;
+								!explicitNoIsolation &&
+								(formula?.isolation === "worktree" ||
+									(this.config.worktree?.enabled === true && !isReadOnlyRoleEarly));
 
-							if (needsWorktree && this.worktrees) {
-								const moleculeId = pearl.parent || pearl.id;
-								const wt = this.worktrees.provision(moleculeId, pearl.title, {
+							if (existingSharedWt && existingSharedWt.status === "active") {
+								// Reuse the shared Goal worktree (including for staggered step:plan_phase architects inspecting prior phases' code)
+								workspacePath = existingSharedWt.path;
+							} else if (needsWorktree && this.worktrees) {
+								const wt = this.worktrees.provision(worktreeMoleculeId, pearl.title, {
 									setupCommand: this.config.worktree?.setupCommand,
 								});
 								workspacePath = wt.path;
 								this.emitEvent("worktree:provisioned", {
-									moleculeId,
+									moleculeId: worktreeMoleculeId,
 									pearlId: ticket.pearl_id,
 									path: wt.path,
 									branch: wt.branch,
@@ -202,7 +224,45 @@ export class Conductor extends EventEmitter {
 							}
 
 							try {
-								let prompt = `Process this task: ${pearl.title}`;
+								const promptSections: string[] = [`# Task: ${pearl.title}`];
+								if (pearl.description?.trim()) {
+									promptSections.push(`## Description & Acceptance Criteria\n${pearl.description.trim()}`);
+								}
+
+								const affectedFiles = Array.isArray(pearl.context?.affected_files)
+									? (pearl.context.affected_files as string[])
+									: [];
+								if (affectedFiles.length > 0) {
+									promptSections.push(`## Target / Affected Files\n${affectedFiles.map((f) => `- \`${f}\``).join("\n")}`);
+								}
+
+								const requiredProofs = Array.isArray(pearl.context?.required_proofs)
+									? (pearl.context.required_proofs as Array<{ label?: string; command?: string }>)
+									: [];
+								if (requiredProofs.length > 0) {
+									promptSections.push(
+										`## Required Proofs (Must Pass Before submit_work)\n${requiredProofs
+											.map((p) => `- **${p.label || p.command}**: \`${p.command || p.label}\``)
+											.join("\n")}`,
+									);
+								}
+
+								let prompt = promptSections.join("\n\n");
+
+								const lastRejection = pearl.context?.last_rejection_feedback;
+								const rejectionHistory = Array.isArray(pearl.context?.rejection_history)
+									? (pearl.context.rejection_history as string[])
+									: [];
+								if (typeof lastRejection === "string" && lastRejection.trim().length > 0) {
+									const historyBlock =
+										rejectionHistory.length > 1
+											? `\n\nPrevious rejections:\n${rejectionHistory
+													.slice(0, -1)
+													.map((r, i) => `${i + 1}. ${r}`)
+													.join("\n")}`
+											: "";
+									prompt = `# GATEKEEPER REJECTION FEEDBACK (FIX BEFORE RESUBMITTING)\nYour previous submission was rejected by the Gatekeeper for the following reason:\n\n> ${lastRejection.trim()}${historyBlock}\n\nAddress EVERY point above, run all required tests/proofs until green, commit your changes atomically, and call \`submit_work\`.\n\n${prompt}`;
+								}
 
 								const followUp = pearl.context?.follow_up_message;
 								if (typeof followUp === "string" && followUp.trim().length > 0) {
@@ -219,7 +279,7 @@ export class Conductor extends EventEmitter {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off. Check the logs and current state to avoid repeating work.`;
 								}
 								if (runtime.name === "acp") {
-									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server (e.g. \`submit_work\`, \`ask_decision\`, \`fail_work\`, possibly prefixed like \`citadel_submit_work\`).\nWhen your changes are complete and verified, call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`.`;
+									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server (e.g. \`submit_work\`, \`ask_decision\`, \`record_proof\`, \`fail_work\`).\n- If a target file or test fixture listed in this ticket does not exist yet, **create it** — do NOT treat missing target files as a blocker.\n- If a build, typecheck, or test command fails, read the error, fix the code, and re-run until green. Do NOT call \`fail_work\` for fixable compile/test errors.\n- When your changes and tests are complete and committed, call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`.`;
 								}
 
 								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)
@@ -241,9 +301,19 @@ export class Conductor extends EventEmitter {
 									state: "starting",
 									role,
 									runtime: runtime.name,
-									model: runtimeOverride?.model,
+									model: runtimeOverride?.model || this.config.agents[role]?.model,
+									effort: runtimeOverride?.effort || this.config.agents[role]?.effort,
 								});
-								const isReadOnlyRole = this.config.agents[role]?.readOnly === true;
+								const isPlanningStep = (pearl.labels || []).some(
+									(l) =>
+										l === "tag:planning" ||
+										l === "formula:prd_to_goal" ||
+										l === "formula:prd_to_roadmap" ||
+										l === "step:plan" ||
+										l === "step:plan_phase" ||
+										l === "step:analyze_prd",
+								);
+								const isReadOnlyRole = this.config.agents[role]?.readOnly === true || isPlanningStep;
 								this.runEvidence.set(ticket.pearl_id, {
 									pearlId: ticket.pearl_id,
 									workspacePath,
@@ -253,93 +323,116 @@ export class Conductor extends EventEmitter {
 									startedAt: Date.now(),
 								});
 
-								const execResult = await runtime.execute({
-									pearl,
-									role,
-									prompt,
-									systemInstructions,
-									workspacePath,
-									resumeSessionId: savedSession?.session_id,
-									model: runtimeOverride?.model,
-									mcpServers,
-									onUpdate: (update) => {
-										this.recordRuntimeUpdate(
+								const MAX_ACP_CONTINUATIONS = runtime.name === "acp" ? 2 : 0;
+								let currentPrompt = prompt;
+								let currentResumeSessionId = savedSession?.session_id;
+								let execResult!: Awaited<ReturnType<typeof runtime.execute>>;
+								let finalPearl = pearl;
+
+								for (let attempt = 0; attempt <= MAX_ACP_CONTINUATIONS; attempt++) {
+									execResult = await runtime.execute({
+										pearl,
+										role,
+										prompt: currentPrompt,
+										systemInstructions: attempt === 0 ? systemInstructions : undefined,
+										workspacePath,
+										resumeSessionId: currentResumeSessionId,
+										model: runtimeOverride?.model || this.config.agents[role]?.model,
+										effort: runtimeOverride?.effort || this.config.agents[role]?.effort,
+										mcpServers,
+										onUpdate: (update) => {
+											this.recordRuntimeUpdate(
+												ticket.pearl_id,
+												ticket.id,
+												role,
+												runtime.name,
+												runtimeOverride?.model || this.config.agents[role]?.model,
+												update,
+												pearl.parent || pearl.id,
+											);
+										},
+										onPermissionRequest: async (permReq) => {
+											this.updateTelemetry(ticket.pearl_id, {
+												state: "waiting_permission",
+												role,
+												runtime: runtime.name,
+												lastTool: permReq.toolName || permReq.title,
+											});
+											const effective = this.getEffectivePolicy(
+												typeof pearl.context?.autonomy_preset === "string"
+													? pearl.context.autonomy_preset
+													: undefined,
+											);
+											const res = await evaluatePermissionPolicy(permReq, effective.policy);
+											this.updateTelemetry(ticket.pearl_id, {
+												state: res.decision === "needs_human" ? "waiting_decision" : "working",
+												role,
+												runtime: runtime.name,
+											});
+											return res;
+										},
+									});
+
+									if (execResult.sessionId) {
+										this.queue.saveSession(ticket.pearl_id, runtime.name, execResult.sessionId);
+										currentResumeSessionId = execResult.sessionId;
+									}
+									const activeEv = this.runEvidence.get(ticket.pearl_id);
+									if (activeEv) {
+										this.lastRunDelta.set(
 											ticket.pearl_id,
-											ticket.id,
-											role,
-											runtime.name,
-											runtimeOverride?.model || this.config.agents[role]?.model,
-											update,
-											pearl.parent || pearl.id,
+											computeGitDelta(activeEv.workspacePath, activeEv.headBefore),
 										);
-									},
-									onPermissionRequest: async (permReq) => {
+									}
+
+									if (execResult.status === "failed") {
 										this.updateTelemetry(ticket.pearl_id, {
-											state: "waiting_permission",
-											role,
-											runtime: runtime.name,
-											lastTool: permReq.toolName || permReq.title,
-										});
-										const effective = this.getEffectivePolicy(
-											typeof pearl.context?.autonomy_preset === "string"
-												? pearl.context.autonomy_preset
-												: undefined,
-										);
-										const res = await evaluatePermissionPolicy(permReq, effective.policy);
-										this.updateTelemetry(ticket.pearl_id, {
-											state: res.decision === "needs_human" ? "waiting_decision" : "working",
+											state: /rate.?limit|429|quota/i.test(execResult.error || "")
+												? "rate_limited"
+												: "idle",
 											role,
 											runtime: runtime.name,
 										});
-										return res;
-									},
-								});
+										throw new Error(execResult.error || `Runtime '${runtime.name}' failed`);
+									}
 
-								if (execResult.sessionId) {
-									this.queue.saveSession(ticket.pearl_id, runtime.name, execResult.sessionId);
-								}
-								const activeEv = this.runEvidence.get(ticket.pearl_id);
-								if (activeEv) {
-									this.lastRunDelta.set(
-										ticket.pearl_id,
-										computeGitDelta(activeEv.workspacePath, activeEv.headBefore),
-									);
+									// Check if the pearl was actually transitioned by the agent
+									finalPearl = await this.pearls.get(ticket.pearl_id);
+
+									if (execResult.status === "needs_human" || finalPearl.status === "needs_human") {
+										this.updateTelemetry(ticket.pearl_id, {
+											state: "waiting_decision",
+											role,
+											runtime: runtime.name,
+										});
+										logger.info(
+											`[${role}] Worker paused for human decision on ${ticket.pearl_id}.`,
+											{ pearlId: ticket.pearl_id },
+										);
+										this.emitEvent("decision:requested", {
+											pearlId: ticket.pearl_id,
+											pearl: finalPearl,
+										});
+										this.emitEvent("pearl:updated", {
+											pearlId: ticket.pearl_id,
+											pearl: finalPearl,
+										});
+										return execResult.output;
+									}
+
+									if (finalPearl.status !== "in_progress") {
+										break;
+									}
+
+									if (attempt < MAX_ACP_CONTINUATIONS) {
+										logger.info(
+											`[${role}] ACP worker exited without calling submit_work for ${ticket.pearl_id}; continuing (${attempt + 1}/${MAX_ACP_CONTINUATIONS}).`,
+											{ pearlId: ticket.pearl_id },
+										);
+										currentPrompt = `You ended your turn without calling \`submit_work\`, so ticket \`${ticket.pearl_id}\` is still \`in_progress\`. Do NOT stop with partial work or excuses. Continue implementing ALL remaining requirements, edge cases, and fixture tests in this worktree right now, run all required proof commands until green, commit your changes, and call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\`. Only call \`ask_decision\` if there is a genuine product/architecture ambiguity.`;
+									}
 								}
 
-								if (execResult.status === "failed") {
-									this.updateTelemetry(ticket.pearl_id, {
-										state: /rate.?limit|429|quota/i.test(execResult.error || "")
-											? "rate_limited"
-											: "idle",
-										role,
-										runtime: runtime.name,
-									});
-									throw new Error(execResult.error || `Runtime '${runtime.name}' failed`);
-								}
-
-								// Check if the pearl was actually transitioned by the agent
-								const finalPearl = await this.pearls.get(ticket.pearl_id);
-
-								if (execResult.status === "needs_human" || finalPearl.status === "needs_human") {
-									this.updateTelemetry(ticket.pearl_id, {
-										state: "waiting_decision",
-										role,
-										runtime: runtime.name,
-									});
-									logger.info(
-										`[${role}] Worker paused for human decision on ${ticket.pearl_id}.`,
-										{ pearlId: ticket.pearl_id },
-									);
-									this.emitEvent("decision:requested", {
-										pearlId: ticket.pearl_id,
-										pearl: finalPearl,
-									});
-									this.emitEvent("pearl:updated", {
-										pearlId: ticket.pearl_id,
-										pearl: finalPearl,
-									});
-									return execResult.output;
-								}
 								this.updateTelemetry(ticket.pearl_id, {
 									state: "idle",
 									role,
@@ -347,31 +440,13 @@ export class Conductor extends EventEmitter {
 								});
 
 								if (finalPearl.status === "in_progress") {
-									// ACP coding agents often complete their work and exit cleanly without invoking MCP submit_work.
-									// Hand off to Gatekeeper verification instead of crashing into a retry loop.
-									if (runtime.name === "acp" && execResult.status === "completed") {
-										logger.info(
-											`[${role}] ACP worker finished cleanly without explicit submit_work for ${ticket.pearl_id}; auto-submitting to verify.`,
-											{ pearlId: ticket.pearl_id },
-										);
-										const autoSubmitted = await this.pearls.update(ticket.pearl_id, {
-											status: "verify",
-											output: {
-												summary: String(execResult.output || "Completed by ACP worker").slice(0, 2000),
-												auto_submitted: true,
-											},
-										});
-										this.emitEvent("ticket:completed", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
-										this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: autoSubmitted });
-										return execResult.output;
-									}
-									// Agent exited without calling submit_work
+									// Clear saved session so the next retry starts with a fresh context instead of replaying an incomplete/defeated thread.
+									this.queue.clearSession(ticket.pearl_id);
 									logger.warn(
-										`[${role}] Agent exited without submitting work for ${ticket.pearl_id}. Force-throwing error to trigger queue retry.`,
+										`[${role}] Agent exited without submitting work for ${ticket.pearl_id} after continuations. Clearing session and retrying.`,
 										{ pearlId: ticket.pearl_id },
 									);
-									// Throwing here instead of completing ensures Hook calls queue.fail()
-									throw new Error(`Agent finished execution but did not submit work (pearl remains 'in_progress').`);
+									throw new Error(`Agent finished execution without calling submit_work (pearl remains 'in_progress').`);
 								}
 								this.emitEvent("ticket:completed", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
 								this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: finalPearl });
@@ -487,7 +562,11 @@ export class Conductor extends EventEmitter {
 									gkCfg?.runtime === "remote"
 								) {
 									const runtime = this.runtimes.resolve(gkRole, this.config, this.pearls);
-									const moleculeId = pearl.parent || pearl.id;
+									const moleculeId =
+										(typeof pearl.context?.worktree_molecule_id === "string" &&
+											pearl.context.worktree_molecule_id) ||
+										pearl.parent ||
+										pearl.id;
 									const wt = this.worktrees?.get(moleculeId);
 									const workspacePath = wt && wt.status === "active" ? wt.path : process.cwd();
 									const mcpServers: RuntimeMcpServerConfig[] = [];
@@ -500,21 +579,54 @@ export class Conductor extends EventEmitter {
 									}
 
 									const workerRole = pearl.assignee || (pearl.context?.role as string) || "worker";
-									const isReadOnlyWorker = this.config.agents[workerRole]?.readOnly === true;
+									const isPlanningStep = (pearl.labels || []).some(
+										(l) =>
+											l === "tag:planning" ||
+											l === "formula:prd_to_goal" ||
+											l === "formula:prd_to_roadmap" ||
+											l === "step:plan" ||
+											l === "step:plan_phase" ||
+											l === "step:analyze_prd",
+									);
+									const isReadOnlyWorker =
+										this.config.agents[workerRole]?.readOnly === true || isPlanningStep;
 									const readOnlyNote = isReadOnlyWorker
-										? `\nNOTE: The worker role "${workerRole}" is read-only (planning/analysis only). Do NOT require source-code edits or commits for this step; verify the submitted plan/output against the task description.`
+										? `\nNOTE: This is a read-only planning/analysis step (role "${workerRole}"). Do NOT require source-code edits, implementation files, Cargo.toml/package.json, or Git commits. Verify ONLY that the submitted structured plan/output covers the task specification cleanly and completely — if a SPEC.md/PRD.md exists, inspect its top-level headings (\`rg -n '^##' SPEC.md\`) and REJECT any incomplete or scaffold-only punt that leaves major spec sections unplanned.`
 										: "";
-									const runDelta = this.lastRunDelta.get(ticket.pearl_id);
+									const runDelta = isReadOnlyWorker ? undefined : this.lastRunDelta.get(ticket.pearl_id);
 									const deltaSection = runDelta
-										? `\n\n## Mechanical Run Delta (Git)\n${runDelta}`
+										? `\n\n## Mechanical Run Delta (Git — Latest Attempt Only)\nNOTE: This delta shows ONLY the latest worker attempt. If this is a retry, earlier commits on the worktree branch may already implement other parts of the ticket — inspect the actual worktree files and \`git log\` before judging completeness.\n${runDelta}`
 										: "";
-									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}\n\n## Gatekeeper Verification Instructions (ACP)\nVerify the work in this workspace (run tests/typecheck if applicable).\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+									const verifyActionLine = isReadOnlyWorker
+										? "Verify the submitted plan/output against the specification (do NOT expect code commits or built artifacts)."
+										: "Verify the work in this workspace (run tests/typecheck if applicable).";
+									const reqProofs = Array.isArray(pearl.context?.required_proofs)
+										? (
+												pearl.context.required_proofs as Array<{
+													kind?: string;
+													label: string;
+													command?: string;
+													required?: boolean;
+												}>
+											).filter((rp) => rp.required !== false && rp.label)
+										: [];
+									const requiredProofsSection =
+										reqProofs.length > 0
+											? `\n\n## Required Proofs (Must Record Before approve_work)\nBefore calling \`approve_work\`, verify and record each required proof with \`record_proof\` using its **exact** \`label\`:\n${reqProofs
+													.map(
+														(rp) =>
+															`- label: \`${rp.label}\` (kind: \`${rp.kind || "command"}\`${rp.command ? `, command: \`${rp.command}\`` : ""})`,
+													)
+													.join("\n")}`
+											: "";
+									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
 									this.updateTelemetry(ticket.pearl_id, {
 										state: "starting",
 										role: gkRole,
 										runtime: runtime.name,
 										model: gkCfg.model,
+										effort: gkCfg.effort,
 									});
 									await runtime.execute({
 										pearl,
@@ -857,6 +969,7 @@ export class Conductor extends EventEmitter {
 
 	async tryAutoCloseContainer(fresh: Pearl): Promise<boolean> {
 		if (this.config.agents.gatekeeper?.autoCloseEpics === false) return false;
+		if (fresh.labels?.includes("phase:awaiting-expansion")) return false;
 		const blockers = fresh.blockers || [];
 		const allPearls = await this.pearls.getAll();
 		const childrenIds = allPearls.filter((p) => p.parent === fresh.id).map((c) => c.id);
@@ -1159,6 +1272,7 @@ export class Conductor extends EventEmitter {
 			role?: string;
 			runtime?: string;
 			model?: string;
+			effort?: "low" | "medium" | "high" | "xhigh";
 			lastTool?: string;
 			usage?: RuntimeUpdateEvent["usage"];
 		},
@@ -1170,6 +1284,7 @@ export class Conductor extends EventEmitter {
 			role: patch.role ?? prev?.role,
 			runtime: patch.runtime ?? prev?.runtime,
 			model: patch.model ?? prev?.model,
+			effort: patch.effort ?? prev?.effort,
 			lastTool: patch.lastTool ?? prev?.lastTool,
 			usage: patch.usage ? { ...(prev?.usage || {}), ...patch.usage } : prev?.usage,
 			updatedAt: Date.now(),

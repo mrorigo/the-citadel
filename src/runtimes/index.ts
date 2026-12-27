@@ -35,6 +35,7 @@ export interface RuntimeOverride {
 	acpCommand?: string;
 	acpArgs?: string[];
 	model?: string;
+	effort?: import("./types").ReasoningEffort;
 }
 
 export class RuntimeRegistry {

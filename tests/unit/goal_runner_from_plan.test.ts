@@ -30,7 +30,7 @@ function createInMemoryPearls(): PearlsClient & {
 				id,
 				title,
 				description: opts.description || "",
-				status: "open",
+				status: opts.status || "open",
 				priority: opts.priority ?? 2,
 				type: opts.type,
 				parent: opts.parent,
@@ -38,6 +38,7 @@ function createInMemoryPearls(): PearlsClient & {
 				labels: opts.labels || [],
 				blockers: [],
 				context: opts.context || {},
+				output: opts.output,
 				created_at: now(),
 				updated_at: now(),
 			};
@@ -61,9 +62,15 @@ function createInMemoryPearls(): PearlsClient & {
 		async update(id: string, updates: any) {
 			const cur = store.get(id);
 			if (!cur) throw new Error(`Pearl not found: ${id}`);
+			let labels = updates.labels ?? cur.labels ?? [];
+			if (Array.isArray(updates.remove_labels) && updates.remove_labels.length > 0) {
+				const rm = new Set(updates.remove_labels);
+				labels = labels.filter((l: string) => !rm.has(l));
+			}
 			const next: Pearl = {
 				...cur,
 				...updates,
+				labels,
 				context: updates.context ?? cur.context,
 				updated_at: now(),
 			};
@@ -276,6 +283,233 @@ describe("GoalRunner DAG Validation, Shared Worktree & From-Plan Compilation", (
 			const updatedPlan = await pearls.get(planPearl.id);
 			expect(updatedPlan.status).toBe("done");
 			expect(updatedPlan.context?.dispatched_goal_id).toBe(json.goalId);
+		} finally {
+			server.stop();
+			queue.close();
+		}
+	});
+
+	test("submit_work rejects empty or malformed output when context.output_schema is present", async () => {
+		const queue = new WorkQueue(join(tempRoot, "queue-schema.sqlite"));
+		const config = ConfigSchema.parse({
+			providers: { ollama: { baseURL: "http://127.0.0.1:11434/v1", apiKey: "ollama" } },
+			agents: {
+				worker: { provider: "ollama", model: "llama3:8b", minWorkers: 0, maxWorkers: 1 },
+				gatekeeper: { provider: "ollama", model: "llama3:8b", minWorkers: 0, maxWorkers: 1 },
+			},
+			pearls: { path: ".pearls", binary: "prl", autoSync: false },
+		});
+		const conductor = new Conductor(pearls, queue, config);
+		const server = new DaemonServer({
+			conductor,
+			pearls,
+			queue,
+			workflowEngine: mockEngine,
+			worktrees,
+			brainRootDir: repoDir,
+			host: "127.0.0.1",
+			port: 0,
+		});
+		const started = server.start();
+
+		try {
+			const planPearl = await pearls.create("Architect Plan: Schema Check", {
+				context: {
+					output_schema: {
+						type: "object",
+						required: ["title", "tickets"],
+						properties: {
+							title: { type: "string" },
+							tickets: {
+								type: "array",
+								minItems: 1,
+								items: { type: "object", required: ["key", "title", "description"] },
+							},
+						},
+					},
+				},
+			});
+			await pearls.update(planPearl.id, { status: "in_progress" });
+
+			// Empty output rejected
+			const badRes = await fetch(`${started.url}/mcp?mode=worker`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: {
+						name: "submit_work",
+						arguments: { pearlId: planPearl.id, summary: "Done", output: {} },
+					},
+				}),
+			});
+			const badJson = (await badRes.json()) as { error?: { message: string }; result?: { isError?: boolean; content?: Array<{ text: string }> } };
+			const errText = badJson.error?.message || badJson.result?.content?.[0]?.text || "";
+			expect(errText).toContain("missing required fields");
+
+			// Valid output accepted
+			const goodRes = await fetch(`${started.url}/mcp?mode=worker`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: {
+						name: "submit_work",
+						arguments: {
+							pearlId: planPearl.id,
+							summary: "Valid plan",
+							output: {
+								title: "Trifle",
+								tickets: [{ key: "scaffold", title: "Scaffold", description: "Init crate" }],
+							},
+						},
+					},
+				}),
+			});
+			expect(goodRes.status).toBe(200);
+			const updated = await pearls.get(planPearl.id);
+			expect(updated.status).toBe("verify");
+		} finally {
+			server.stop();
+			queue.close();
+		}
+	});
+
+	test("staggered roadmap creates gated phases and expand-phase spawns child tickets on shared worktree", async () => {
+		const queue = new WorkQueue(join(tempRoot, "queue-staggered.sqlite"));
+		const config = ConfigSchema.parse({
+			providers: { ollama: { baseURL: "http://127.0.0.1:11434/v1", apiKey: "ollama" } },
+			agents: {
+				worker: { provider: "ollama", model: "llama3:8b", minWorkers: 0, maxWorkers: 1 },
+				gatekeeper: { provider: "ollama", model: "llama3:8b", minWorkers: 0, maxWorkers: 1 },
+			},
+			pearls: { path: ".pearls", binary: "prl", autoSync: false },
+		});
+		const conductor = new Conductor(pearls, queue, config);
+		const server = new DaemonServer({
+			conductor,
+			pearls,
+			queue,
+			workflowEngine: mockEngine,
+			worktrees,
+			brainRootDir: repoDir,
+			host: "127.0.0.1",
+			port: 0,
+		});
+		const started = server.start();
+
+		try {
+			const roadmapPearl = await pearls.create("Architect Roadmap: Trifle", {
+				status: "done",
+				output: {
+					title: "Trifle Staggered",
+					summary: "Build Trifle in two phases",
+					stack: "rust",
+					commands: { test: "cargo test --workspace" },
+					architecture_md: "# Architecture\n\nModular Rust engine.",
+					phases: [
+						{
+							key: "phase-1-bootstrap",
+							title: "Workspace Bootstrap",
+							spec_sections: ["§1-§3"],
+							scope: "Create Cargo workspace and smoke test.",
+							dependsOn: [],
+							exit_criteria: "cargo test passes",
+						},
+						{
+							key: "phase-2-git",
+							title: "Git Snapshot Engine",
+							spec_sections: ["§4-§5"],
+							scope: "Implement Git snapshot acquisition.",
+							dependsOn: ["phase-1-bootstrap"],
+							exit_criteria: "Git fixture tests pass",
+						},
+					],
+				},
+			});
+
+			const roadmapRes = await fetch(`${started.url}/api/goals/from-plan`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					pearlId: roadmapPearl.id,
+					isolation: "worktree",
+					appendIntegrateStep: true,
+				}),
+			});
+			expect(roadmapRes.status).toBe(201);
+			const roadmapJson = (await roadmapRes.json()) as {
+				goalId: string;
+				staggered: boolean;
+				phaseIds: Record<string, { planId: string; gateId: string }>;
+				ticketIds: Record<string, string>;
+			};
+			expect(roadmapJson.staggered).toBe(true);
+			const p1 = roadmapJson.phaseIds["phase-1-bootstrap"]!;
+			const p2 = roadmapJson.phaseIds["phase-2-git"]!;
+			expect(p1.planId).toBeTruthy();
+			expect(p1.gateId).toBeTruthy();
+
+			const p1Gate = await pearls.get(p1.gateId);
+			expect(p1Gate.labels).toContain("phase:awaiting-expansion");
+			expect(p1Gate.blockers).toContain(p1.planId);
+
+			const p2Plan = await pearls.get(p2.planId);
+			expect(p2Plan.blockers).toContain(p1.gateId);
+
+			// Simulate Phase 1 architect completing with 2 surgical tickets
+			await pearls.update(p1.planId, {
+				status: "done",
+				output: {
+					title: "Phase 1 Tickets",
+					summary: "Two small slices",
+					tickets: [
+						{
+							key: "cargo-init",
+							title: "Init Cargo workspace",
+							description: "Create Cargo.toml and smoke test",
+							dependsOn: [],
+						},
+						{
+							key: "model-types",
+							title: "Add core model types",
+							description: "Define Report and Finding DTOs",
+							dependsOn: ["cargo-init"],
+						},
+					],
+				},
+			});
+
+			// Gate must NOT auto-close before expansion
+			expect(await conductor.tryAutoCloseContainer(await pearls.get(p1.gateId))).toBe(false);
+
+			// Expand Phase 1
+			const expandRes = await fetch(`${started.url}/api/goals/expand-phase`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ pearlId: p1.planId }),
+			});
+			expect(expandRes.status).toBe(201);
+			const expandJson = (await expandRes.json()) as {
+				goalId: string;
+				gateId: string;
+				ticketIds: Record<string, string>;
+			};
+			expect(expandJson.goalId).toBe(roadmapJson.goalId);
+			expect(expandJson.gateId).toBe(p1.gateId);
+
+			const cargoTicket = await pearls.get(expandJson.ticketIds["cargo-init"]!);
+			const modelTicket = await pearls.get(expandJson.ticketIds["model-types"]!);
+			expect(cargoTicket.parent).toBe(p1.gateId);
+			expect(cargoTicket.context?.worktree_molecule_id).toBe(roadmapJson.goalId);
+			expect(modelTicket.blockers).toContain(cargoTicket.id);
+
+			const p1GateAfter = await pearls.get(p1.gateId);
+			expect(p1GateAfter.labels).not.toContain("phase:awaiting-expansion");
 		} finally {
 			server.stop();
 			queue.close();
