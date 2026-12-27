@@ -76,6 +76,9 @@ export class Conductor extends EventEmitter {
 	private telemetry = new Map<string, RuntimeTelemetry>();
 	private runEvidence = new Map<string, ActiveRunEvidence>();
 	private lastRunDelta = new Map<string, string>();
+	private activeWorktreeLocks = new Set<string>();
+	private activeRunControllers = new Map<string, AbortController>();
+	private decisionPausedRuns = new Set<string>();
 	private activityStore?: ActivityStore;
 
 	constructor(
@@ -323,6 +326,8 @@ export class Conductor extends EventEmitter {
 									startedAt: Date.now(),
 								});
 
+								this.activeWorktreeLocks.add(worktreeMoleculeId);
+								this.decisionPausedRuns.delete(ticket.pearl_id);
 								const MAX_ACP_CONTINUATIONS = runtime.name === "acp" ? 2 : 0;
 								let currentPrompt = prompt;
 								let currentResumeSessionId = savedSession?.session_id;
@@ -330,48 +335,59 @@ export class Conductor extends EventEmitter {
 								let finalPearl = pearl;
 
 								for (let attempt = 0; attempt <= MAX_ACP_CONTINUATIONS; attempt++) {
-									execResult = await runtime.execute({
-										pearl,
-										role,
-										prompt: currentPrompt,
-										systemInstructions: attempt === 0 ? systemInstructions : undefined,
-										workspacePath,
-										resumeSessionId: currentResumeSessionId,
-										model: runtimeOverride?.model || this.config.agents[role]?.model,
-										effort: runtimeOverride?.effort || this.config.agents[role]?.effort,
-										mcpServers,
-										onUpdate: (update) => {
-											this.recordRuntimeUpdate(
-												ticket.pearl_id,
-												ticket.id,
+									const runController = new AbortController();
+									this.activeRunControllers.set(ticket.pearl_id, runController);
+									try {
+										execResult = await runtime.execute(
+											{
+												pearl,
 												role,
-												runtime.name,
-												runtimeOverride?.model || this.config.agents[role]?.model,
-												update,
-												pearl.parent || pearl.id,
-											);
-										},
-										onPermissionRequest: async (permReq) => {
-											this.updateTelemetry(ticket.pearl_id, {
-												state: "waiting_permission",
-												role,
-												runtime: runtime.name,
-												lastTool: permReq.toolName || permReq.title,
-											});
-											const effective = this.getEffectivePolicy(
-												typeof pearl.context?.autonomy_preset === "string"
-													? pearl.context.autonomy_preset
-													: undefined,
-											);
-											const res = await evaluatePermissionPolicy(permReq, effective.policy);
-											this.updateTelemetry(ticket.pearl_id, {
-												state: res.decision === "needs_human" ? "waiting_decision" : "working",
-												role,
-												runtime: runtime.name,
-											});
-											return res;
-										},
-									});
+												prompt: currentPrompt,
+												systemInstructions: attempt === 0 ? systemInstructions : undefined,
+												workspacePath,
+												resumeSessionId: currentResumeSessionId,
+												model: runtimeOverride?.model || this.config.agents[role]?.model,
+												effort: runtimeOverride?.effort || this.config.agents[role]?.effort,
+												mcpServers,
+												onUpdate: (update) => {
+													this.recordRuntimeUpdate(
+														ticket.pearl_id,
+														ticket.id,
+														role,
+														runtime.name,
+														runtimeOverride?.model || this.config.agents[role]?.model,
+														update,
+														pearl.parent || pearl.id,
+													);
+												},
+												onPermissionRequest: async (permReq) => {
+													this.updateTelemetry(ticket.pearl_id, {
+														state: "waiting_permission",
+														role,
+														runtime: runtime.name,
+														lastTool: permReq.toolName || permReq.title,
+													});
+													const effective = this.getEffectivePolicy(
+														typeof pearl.context?.autonomy_preset === "string"
+															? pearl.context.autonomy_preset
+															: undefined,
+													);
+													const res = await evaluatePermissionPolicy(permReq, effective.policy);
+													this.updateTelemetry(ticket.pearl_id, {
+														state: res.decision === "needs_human" ? "waiting_decision" : "working",
+														role,
+														runtime: runtime.name,
+													});
+													return res;
+												},
+											},
+											runController.signal,
+										);
+									} finally {
+										if (this.activeRunControllers.get(ticket.pearl_id) === runController) {
+											this.activeRunControllers.delete(ticket.pearl_id);
+										}
+									}
 
 									if (execResult.sessionId) {
 										this.queue.saveSession(ticket.pearl_id, runtime.name, execResult.sessionId);
@@ -385,7 +401,8 @@ export class Conductor extends EventEmitter {
 										);
 									}
 
-									if (execResult.status === "failed") {
+									const pausedForDecision = this.decisionPausedRuns.delete(ticket.pearl_id);
+									if (execResult.status === "failed" && !pausedForDecision) {
 										this.updateTelemetry(ticket.pearl_id, {
 											state: /rate.?limit|429|quota/i.test(execResult.error || "")
 												? "rate_limited"
@@ -399,7 +416,11 @@ export class Conductor extends EventEmitter {
 									// Check if the pearl was actually transitioned by the agent
 									finalPearl = await this.pearls.get(ticket.pearl_id);
 
-									if (execResult.status === "needs_human" || finalPearl.status === "needs_human") {
+									if (
+										pausedForDecision ||
+										execResult.status === "needs_human" ||
+										finalPearl.status === "needs_human"
+									) {
 										this.updateTelemetry(ticket.pearl_id, {
 											state: "waiting_decision",
 											role,
@@ -482,6 +503,10 @@ export class Conductor extends EventEmitter {
 								}
 								// Rethrow to ensure ticket is failed in queue
 								throw error;
+							} finally {
+								this.activeRunControllers.delete(ticket.pearl_id);
+								this.decisionPausedRuns.delete(ticket.pearl_id);
+								this.activeWorktreeLocks.delete(worktreeMoleculeId);
 							}
 						},
 						this.queue,
@@ -591,7 +616,7 @@ export class Conductor extends EventEmitter {
 									const isReadOnlyWorker =
 										this.config.agents[workerRole]?.readOnly === true || isPlanningStep;
 									const readOnlyNote = isReadOnlyWorker
-										? `\nNOTE: This is a read-only planning/analysis step (role "${workerRole}"). Do NOT require source-code edits, implementation files, Cargo.toml/package.json, or Git commits. Verify ONLY that the submitted structured plan/output covers the task specification cleanly and completely — if a SPEC.md/PRD.md exists, inspect its top-level headings (\`rg -n '^##' SPEC.md\`) and REJECT any incomplete or scaffold-only punt that leaves major spec sections unplanned.`
+										? `\nNOTE: This is a read-only planning/analysis step (role "${workerRole}"). Do NOT require source-code edits, implementation files, Cargo.toml/package.json, or Git commits. The human operator will review and launch this plan before workers run, so do NOT reject over minor file-count nitpicks, ticket-count preferences, or boundary-style opinions. Only reject if the plan is structurally broken (e.g., scaffold-only punt, omits major in-scope sections of the phase/spec, has invalid/cyclic dependencies, or gives vague 1-sentence ticket descriptions).`
 										: "";
 									const runDelta = isReadOnlyWorker ? undefined : this.lastRunDelta.get(ticket.pearl_id);
 									const deltaSection = runDelta
@@ -1059,7 +1084,28 @@ export class Conductor extends EventEmitter {
 		return false;
 	}
 
+	private resolveWorktreeKey(pearl: Pearl): string | null {
+		if (typeof pearl.context?.worktree_molecule_id === "string" && pearl.context.worktree_molecule_id) {
+			return pearl.context.worktree_molecule_id;
+		}
+		return pearl.parent || null;
+	}
+
 	private async routeReadyPearls(readyPearls: Pearl[]) {
+		// Serialize mutating work per shared worktree so concurrent workers (and Gatekeeper
+		// verifications) never race on .git/index.lock, Cargo target/, or dirty files.
+		const busyWorktrees = new Set<string>(this.activeWorktreeLocks);
+		const activeTickets = [
+			...this.queue.getAllTickets("processing"),
+			...this.queue.getAllTickets("queued"),
+		];
+		for (const active of activeTickets) {
+			const p = await this.pearls.get(active.pearl_id).catch(() => null);
+			if (!p) continue;
+			const key = this.resolveWorktreeKey(p);
+			if (key) busyWorktrees.add(key);
+		}
+
 		for (const pearl of readyPearls) {
 			if (this.queue.getActiveTicket(pearl.id)) continue;
 
@@ -1072,6 +1118,15 @@ export class Conductor extends EventEmitter {
 			}
 
 			if (await this.shouldSkipReadyPearl(fresh)) continue;
+
+			const worktreeKey = this.resolveWorktreeKey(fresh);
+			if (worktreeKey && busyWorktrees.has(worktreeKey)) {
+				logger.debug(
+					`[Router] Deferring ${pearl.id}: shared worktree '${worktreeKey}' already has an active ticket`,
+					{ pearlId: pearl.id },
+				);
+				continue;
+			}
 
 			const piped = await this.dataPiper.pipeData(pearl.id);
 			if (piped) {
@@ -1150,6 +1205,7 @@ export class Conductor extends EventEmitter {
 				targetRole,
 			});
 			this.queue.enqueue(pearl.id, currentPearl.priority, targetRole);
+			if (worktreeKey) busyWorktrees.add(worktreeKey);
 			this.emitEvent("ticket:queued", {
 				pearlId: pearl.id,
 				priority: currentPearl.priority,
@@ -1263,6 +1319,18 @@ export class Conductor extends EventEmitter {
 
 	getRunEvidence(pearlId: string): ActiveRunEvidence | undefined {
 		return this.runEvidence.get(pearlId);
+	}
+
+	pauseRunForDecision(pearlId: string): void {
+		const controller = this.activeRunControllers.get(pearlId);
+		if (!controller || controller.signal.aborted) return;
+		this.decisionPausedRuns.add(pearlId);
+		// Allow the ask_decision MCP HTTP response to flush before cancelling the ACP turn.
+		setTimeout(() => {
+			if (!controller.signal.aborted) {
+				controller.abort("needs_human");
+			}
+		}, 150);
 	}
 
 	updateTelemetry(

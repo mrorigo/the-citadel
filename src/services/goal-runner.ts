@@ -401,7 +401,8 @@ export class GoalRunner {
 				"",
 				"## Instructions",
 				"- Inspect the **current worktree code** (built by earlier phases) and read ONLY the relevant spec sections in 200-300 line chunks (never run bare `cat SPEC.md`).",
-				"- Decompose this single phase into **3-8 small, surgical tickets**. Keep each ticket focused on **at most 1 subsystem / 1-4 files** so a worker finishes every requirement, edge case, and test cleanly in a single pass.",
+				"- Decompose this single phase into focused, surgical tickets (typically **3-10 tickets**, aiming for 1 cohesive subsystem and roughly 2-6 files per ticket so a worker finishes every requirement, edge case, and test cleanly in a single pass).",
+				"- Cover the phase's stated scope and listed spec sections without spilling into unrelated downstream phases.",
 				"- Every ticket `description` must have 4-6 concrete bullets citing exact spec sections, types/functions, edge cases, and required unit/fixture tests.",
 				"- Include runnable command proofs on every ticket:",
 				commandsHint,
@@ -621,19 +622,28 @@ export class GoalRunner {
 		const goals = all.filter((p) => p.type === "goal" || p.labels?.includes("goal"));
 
 		return goals.map((goal) => {
-			const children = all.filter((p) => p.parent === goal.id);
+			// Collect direct children and nested phase grandchildren (e.g., tickets under Phase Gate epics)
+			const directIds = new Set(all.filter((p) => p.parent === goal.id).map((p) => p.id));
+			const descendants = all.filter(
+				(p) =>
+					p.id !== goal.id &&
+					(p.parent === goal.id ||
+						(p.parent && directIds.has(p.parent)) ||
+						p.context?.worktree_molecule_id === goal.id),
+			);
+			const actionable = descendants.filter((p) => p.type !== "epic" && p.type !== "goal");
 			const stats = {
-				total: children.length,
-				open: children.filter((c) => c.status === "open").length,
-				in_progress: children.filter((c) => c.status === "in_progress").length,
-				needs_human: children.filter((c) => c.status === "needs_human").length,
-				verify: children.filter((c) => c.status === "verify").length,
-				review: children.filter((c) => c.status === "review").length,
-				done: children.filter((c) => c.status === "done").length,
+				total: actionable.length,
+				open: actionable.filter((c) => c.status === "open").length,
+				in_progress: actionable.filter((c) => c.status === "in_progress").length,
+				needs_human: actionable.filter((c) => c.status === "needs_human").length,
+				verify: actionable.filter((c) => c.status === "verify").length,
+				review: actionable.filter((c) => c.status === "review").length,
+				done: actionable.filter((c) => c.status === "done").length,
 				percent: 0,
 			};
 			stats.percent = stats.total > 0 ? Math.round((stats.done / stats.total) * 100) : 0;
-			return { goal, tickets: children, stats };
+			return { goal, tickets: descendants, stats };
 		});
 	}
 }

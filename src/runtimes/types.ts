@@ -10,7 +10,7 @@ export type AcpPresetName =
 
 export const ACP_PRESETS: Record<AcpPresetName, { command: string; args: string[] }> = {
 	"claude-code": { command: "npx", args: ["-y", "@agentclientprotocol/claude-agent-acp"] },
-	codex: { command: "npx", args: ["-y", "@agentclientprotocol/codex-acp"] },
+	codex: { command: "npx", args: ["-y", "@agentclientprotocol/codex-acp@latest"] },
 	gemini: { command: "gemini", args: ["--acp"] },
 	opencode: { command: "opencode", args: ["acp"] },
 	"ollama-opencode": { command: "ollama", args: ["launch", "-y", "opencode", "--", "acp"] },

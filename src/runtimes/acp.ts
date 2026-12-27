@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { Readable, Writable } from "node:stream";
@@ -21,6 +21,25 @@ import {
 	type RuntimePermissionRequest,
 	type WorkerRuntime,
 } from "./types";
+
+const PRESET_LOCAL_BINARIES: Partial<Record<AcpPresetName, string>> = {
+	codex: "codex-acp",
+	"claude-code": "claude-agent-acp",
+};
+
+function findBinaryOnPath(bin: string): string | null {
+	try {
+		const res = spawnSync(process.platform === "win32" ? "where" : "which", [bin], {
+			encoding: "utf-8",
+		});
+		if (res.status === 0 && res.stdout?.trim()) {
+			return res.stdout.trim().split(/\r?\n/)[0] || null;
+		}
+	} catch {
+		// ignore lookup errors
+	}
+	return null;
+}
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 const CITADEL_CLI_PATH = resolve(THIS_DIR, "../cli.ts");
@@ -120,12 +139,20 @@ export class ACPRuntime implements WorkerRuntime {
 		args: string[];
 		modelAppliedViaCli: boolean;
 	} {
-		const base = this.options.command
-			? { command: this.options.command, args: [...(this.options.args || [])] }
-			: {
-					command: ACP_PRESETS[this.options.preset || "claude-code"].command,
-					args: [...ACP_PRESETS[this.options.preset || "claude-code"].args],
-				};
+		const presetName: AcpPresetName = this.options.preset || "claude-code";
+		let base: { command: string; args: string[] };
+		if (this.options.command) {
+			base = { command: this.options.command, args: [...(this.options.args || [])] };
+		} else {
+			const localBinName = PRESET_LOCAL_BINARIES[presetName];
+			const localBinPath = localBinName ? findBinaryOnPath(localBinName) : null;
+			base = localBinPath
+				? { command: localBinPath, args: [] }
+				: {
+						command: ACP_PRESETS[presetName].command,
+						args: [...ACP_PRESETS[presetName].args],
+					};
+		}
 
 		// For `ollama launch ...`, pass `-m <model>` directly to Ollama so it
 		// configures the local model for the launched integration automatically.
@@ -142,7 +169,9 @@ export class ACPRuntime implements WorkerRuntime {
 		}
 
 		const isCodex =
-			this.options.preset === "codex" || base.args.some((a) => a.includes("codex-acp"));
+			this.options.preset === "codex" ||
+			base.command.includes("codex-acp") ||
+			base.args.some((a) => a.includes("codex-acp"));
 
 		// When running codex-acp inside a Git worktree, `.git` points to the parent
 		// repo's `.git/worktrees/<name>` directory outside `cwd`. Grant Codex's
@@ -226,9 +255,22 @@ export class ACPRuntime implements WorkerRuntime {
 					const text = update.content?.type === "text" ? update.content.text : "";
 					req.onUpdate?.({ kind: "thought", content: text, raw: update });
 				} else if (update.sessionUpdate === "tool_call") {
+					const rawUpdate = update as Record<string, any>;
+					const rawCmd = rawUpdate.rawInput?.command;
+					const cmdText = Array.isArray(rawCmd)
+						? rawCmd.map(String).join(" ")
+						: typeof rawCmd === "string"
+							? rawCmd
+							: undefined;
+					const resolvedName =
+						(typeof update.title === "string" && update.title.trim()) ||
+						(typeof rawUpdate.name === "string" && rawUpdate.name.trim()) ||
+						(typeof rawUpdate.kind === "string" && rawUpdate.kind.trim()) ||
+						undefined;
 					req.onUpdate?.({
 						kind: "tool_call",
-						toolName: update.title,
+						toolName: resolvedName,
+						content: cmdText,
 						toolCallId: update.toolCallId,
 						status: update.status,
 						raw: update,
@@ -468,6 +510,9 @@ export class ACPRuntime implements WorkerRuntime {
 				}
 
 				const onAbort = () => {
+					if (signal?.reason === "needs_human") {
+						needsHumanTriggered = true;
+					}
 					if (activeSessionId) {
 						void cx.notify("session/cancel", { sessionId: activeSessionId }).catch(() => {});
 					}
@@ -504,6 +549,13 @@ export class ACPRuntime implements WorkerRuntime {
 
 			return result;
 		} catch (error: unknown) {
+			if (needsHumanTriggered) {
+				return {
+					status: "needs_human",
+					sessionId: activeSessionId,
+					output: collectedText.trim() || undefined,
+				};
+			}
 			const message = error instanceof Error ? error.message : String(error);
 			logger.error(`[ACPRuntime] Execution failed for ${req.pearl.id}: ${message}`, {
 				stderr: stderrBuf.slice(-1000),

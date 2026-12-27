@@ -832,15 +832,29 @@ export class CitadelMcpHandler {
 			case "ask_decision": {
 				const pearlId = String(args.pearlId);
 				const parsed = AskDecisionInputSchema.parse(args);
-				return requestHumanDecision(pearlId, parsed, pearls, (id, decision) => {
+				const res = await requestHumanDecision(pearlId, parsed, pearls, (id, decision) => {
 					conductor.emitEvent("decision:requested", { pearlId: id, decision });
 				});
+				if (typeof conductor.pauseRunForDecision === "function") {
+					conductor.pauseRunForDecision(pearlId);
+				}
+				return {
+					...res,
+					instruction:
+						"Pearl is now paused in needs_human awaiting a human decision. End your turn immediately — do NOT sleep, poll, or call fail_work/submit_work.",
+				};
 			}
 
 			case "submit_work": {
 				const pearlId = String(args.pearlId);
 				const summary = String(args.summary || "Work submitted via MCP");
 				const output = args.output !== undefined ? args.output : { summary };
+				const current = await pearls.get(pearlId);
+				if (current.status === "needs_human") {
+					throw new Error(
+						`Cannot submit_work on ${pearlId}: pearl is paused in needs_human awaiting a human decision. End your turn and wait for human resolution.`,
+					);
+				}
 				const evidenceCheck = validateSubmissionEvidence(
 					typeof conductor.getRunEvidence === "function"
 						? conductor.getRunEvidence(pearlId)
@@ -854,7 +868,6 @@ export class CitadelMcpHandler {
 				if (!evidenceCheck.ok) {
 					throw new Error(evidenceCheck.reason || "Submission evidence check failed");
 				}
-				const current = await pearls.get(pearlId);
 
 				// Mechanically validate output against step output_schema if defined
 				const outputSchema = current.context?.output_schema as
@@ -1111,6 +1124,11 @@ export class CitadelMcpHandler {
 				const pearlId = String(args.pearlId);
 				const reason = String(args.reason || "Work failed via MCP");
 				const existing = await pearls.get(pearlId);
+				if (existing.status === "needs_human") {
+					throw new Error(
+						`Cannot fail_work on ${pearlId}: pearl is paused in needs_human awaiting a human decision. End your turn and wait for human resolution.`,
+					);
+				}
 				const labels = Array.from(new Set([...(existing.labels || []), "failed"]));
 				const updated = await pearls.update(pearlId, {
 					status: "done",
