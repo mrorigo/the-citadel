@@ -74,9 +74,9 @@ export const createRejectWorkTool = (_context: AgentContext, pearls?: import("..
 
             const prevRejections = Number(pearl.context?.rejection_count || 0);
             const nextRejections = prevRejections + 1;
-            let maxRejections = 2;
+            let maxRejections = 4;
             try {
-                maxRejections = getConfig().autonomy?.maxRejections ?? 2;
+                maxRejections = getConfig().autonomy?.maxRejections ?? 4;
             } catch {
                 // config may not be loaded in isolated unit tests
             }

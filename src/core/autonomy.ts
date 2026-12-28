@@ -31,7 +31,7 @@ export const DEFAULT_AUTONOMY_POLICY: AutonomyPolicy = {
 	sandboxImage: "citadel-sandbox:latest",
 	maxFilesChanged: 25,
 	maxLinesChanged: 1000,
-	maxRejections: 2,
+	maxRejections: 4,
 };
 
 export const AUTONOMY_PRESETS: Record<
@@ -46,7 +46,7 @@ export const AUTONOMY_PRESETS: Record<
 			autoMerge: false,
 			maxFilesChanged: 15,
 			maxLinesChanged: 500,
-			maxRejections: 2,
+			maxRejections: 4,
 			requireHumanApprovalOn: [
 				"**/auth/**",
 				"**/billing/**",
@@ -64,7 +64,7 @@ export const AUTONOMY_PRESETS: Record<
 			autoMerge: false,
 			maxFilesChanged: 40,
 			maxLinesChanged: 2000,
-			maxRejections: 3,
+			maxRejections: 5,
 			requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
 		},
 	},
@@ -77,7 +77,7 @@ export const AUTONOMY_PRESETS: Record<
 			defaultSandboxForLightsOut: true,
 			maxFilesChanged: 20,
 			maxLinesChanged: 800,
-			maxRejections: 2,
+			maxRejections: 4,
 			requireHumanApprovalOn: [
 				"**/auth/**",
 				"**/billing/**",
@@ -95,7 +95,7 @@ export const AUTONOMY_PRESETS: Record<
 			defaultSandboxForLightsOut: true,
 			maxFilesChanged: 25,
 			maxLinesChanged: 1000,
-			maxRejections: 2,
+			maxRejections: 4,
 			preferredRuntime: "remote",
 			requireHumanApprovalOn: ["**/auth/**", "**/billing/**", "**/migrations/**"],
 		},

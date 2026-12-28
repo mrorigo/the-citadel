@@ -241,6 +241,10 @@ export class ACPRuntime implements WorkerRuntime {
 		let collectedText = "";
 		let needsHumanTriggered = false;
 		let activeSessionId: string | undefined;
+		let prevContextUsed = 0;
+		let accInputTokens = 0;
+		let accCachedInputTokens = 0;
+		let accOutputTokens = 0;
 
 		const app = client()
 			.onNotification("session/update", ({ params }) => {
@@ -328,8 +332,33 @@ export class ACPRuntime implements WorkerRuntime {
 							: typeof u.costUsd === "number"
 								? u.costUsd
 								: undefined;
-					const inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
-					const outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : undefined;
+					let inputTokens = typeof u.inputTokens === "number" ? u.inputTokens : undefined;
+					let cachedInputTokens =
+						typeof u.cachedInputTokens === "number" ? u.cachedInputTokens : undefined;
+					let outputTokens = typeof u.outputTokens === "number" ? u.outputTokens : undefined;
+
+					// When the ACP server only reports aggregate context occupancy (`used`),
+					// accumulate per-step cached prefix re-reads and new uncached/output deltas.
+					if (inputTokens === undefined && outputTokens === undefined && used > 0) {
+						if (prevContextUsed === 0) {
+							accInputTokens += used;
+							prevContextUsed = used;
+						} else if (used > prevContextUsed) {
+							const delta = used - prevContextUsed;
+							accCachedInputTokens += prevContextUsed;
+							accInputTokens += delta * 0.75;
+							accOutputTokens += delta * 0.25;
+							prevContextUsed = used;
+						} else if (used < prevContextUsed) {
+							// Context compaction or reset
+							accInputTokens += used;
+							prevContextUsed = used;
+						}
+						inputTokens = Math.round(accInputTokens);
+						cachedInputTokens = Math.round(accCachedInputTokens);
+						outputTokens = Math.round(accOutputTokens);
+					}
+
 					const rateLimitResetAt =
 						typeof u.rateLimitResetAt === "number" ? u.rateLimitResetAt : undefined;
 					const pct = size > 0 ? Math.round((used / size) * 100) : 0;
@@ -341,6 +370,7 @@ export class ACPRuntime implements WorkerRuntime {
 							usedTokens: used,
 							contextSize: size > 0 ? size : undefined,
 							inputTokens,
+							cachedInputTokens,
 							outputTokens,
 							costUsd,
 							rateLimitResetAt,

@@ -1262,9 +1262,9 @@ export class CitadelMcpHandler {
 				const current = await pearls.get(pearlId);
 				const existingCtx = current.context || {};
 				const nextRejections = Number(existingCtx.rejection_count || 0) + 1;
-				let maxRejections = 2;
+				let maxRejections = 4;
 				try {
-					maxRejections = getConfig().autonomy?.maxRejections ?? 2;
+					maxRejections = getConfig().autonomy?.maxRejections ?? 4;
 				} catch {
 					// Use default when config not loaded
 				}

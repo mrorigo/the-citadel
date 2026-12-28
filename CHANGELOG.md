@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.1] - 2026-12-28
+
+### Added
+- **Cache-Aware Multi-Step Cost Estimation**: Added `cachedInputTokens` and `cachedInputPerMillion` to `cost-estimator` (defaulting to a 90% prompt-cache discount) and per-step delta accumulation in `ACPRuntime` when ACP servers only report context occupancy (`used`).
+- **Up-to-Date Model Pricing Table**: Updated `MODEL_PRICING_RULES` with current published list and cached-input rates for OpenAI GPT-6 (`luna`, `terra`, `sol`, `astra`), GPT-5.4, Anthropic Claude Fable (`5.2`) and Claude `4.5`/`4.6` (`opus`, `sonnet`, `haiku`), and Google Gemini 4 (`carbon`, `neon`, `helium`/`hydrogen`) and Gemini 3/2.5.
+
+### Changed
+- **Higher Default Rejection Cap**: Raised default `autonomy.maxRejections` from `2` to `4` (`5` for `trusted-local`) so workers can resolve Gatekeeper feedback before escalating to `needs_human`.
+
+### Fixed
+- **Verify-Window Worktree Race**: Extended `Conductor.routeReadyPearls()` to treat pearls in `in_progress` or `verify` as holding their shared worktree lock, preventing a second worker from mutating the worktree while Gatekeeper is verifying a submission.
+
+## [0.22.0] - 2026-12-27
+
+### Added
+- **Two-Tier Staggered Phase Roadmaps**: Added `GoalRunner.createStaggeredGoal()` and `expandPhase()`, `POST /api/goals/from-plan` roadmap compilation (`phases[]`), `POST /api/goals/expand-phase`, `phase:awaiting-expansion` gate guards, and nested Goal progress rollups in `listGoals()`.
+- **End-to-End Reasoning Effort (`low | medium | high | xhigh`)**: Wired `effort` through config schema, `Conductor`, `ACPRuntime` (`-c model_reasoning_effort` + `reasoning_effort`/`effort` config option), `RunnerClient`, and telemetry.
+- **Per-Worktree Serialization Lock**: Serialized concurrent mutating tickets per shared worktree (`activeWorktreeLocks` + queue check) while keeping parallelism across distinct Goals.
+- **PATH-First ACP Binary Resolution**: `codex` and `claude-code` presets prefer local `codex-acp` / `claude-agent-acp` binaries on `PATH` before falling back to `npx -y ...@latest`.
+
+### Fixed
+- **`ask_decision` Auto-Pause & `needs_human` Guard**: `Conductor.pauseRunForDecision()` cancels the active ACP turn cleanly after `ask_decision`, and `fail_work`/`submit_work` refuse to overwrite an active `needs_human` pearl.
+- **ACP Continuation Loop & Fresh Retries**: Replaced blind ACP auto-submit with bounded continuation nudges, cleared stale ACP sessions on rejection/retry/reset, and ignored untracked build directories (`target/`, `node_modules/`, etc.) in `validateSubmissionEvidence()`.
+- **Command-Aware Proof Matching**: `approve_work` now satisfies required proofs by exact label or matching command substring, and Gatekeeper prompts list exact required proof labels.
+- **Project Init & Resilient Health Checks**: `POST /api/projects/:id/init` unloads stale workspace contexts before switching, ensures `.gitignore` + initial Git commit, and `/api/health` / `/api/worktrees` degrade cleanly on SQLite I/O errors.
+
 ## [0.21.0] - 2026-12-26
 
 ### Added

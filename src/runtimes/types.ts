@@ -39,6 +39,7 @@ export interface RuntimeUsageMetrics {
 	usedTokens?: number;
 	contextSize?: number;
 	inputTokens?: number;
+	cachedInputTokens?: number;
 	outputTokens?: number;
 	costUsd?: number;
 	rateLimitResetAt?: number;

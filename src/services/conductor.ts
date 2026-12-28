@@ -1105,6 +1105,13 @@ export class Conductor extends EventEmitter {
 			const key = this.resolveWorktreeKey(p);
 			if (key) busyWorktrees.add(key);
 		}
+		// Also treat any pearl currently in_progress or awaiting Gatekeeper verification as holding its worktree
+		const allPearls = await this.pearls.getAll().catch(() => [] as Pearl[]);
+		for (const p of allPearls) {
+			if (p.status !== "in_progress" && p.status !== "verify") continue;
+			const key = this.resolveWorktreeKey(p);
+			if (key) busyWorktrees.add(key);
+		}
 
 		for (const pearl of readyPearls) {
 			if (this.queue.getActiveTicket(pearl.id)) continue;

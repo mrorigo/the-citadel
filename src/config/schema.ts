@@ -94,7 +94,7 @@ export const ConfigSchema = z.object({
 			sandboxImage: z.string().default("citadel-sandbox:latest"),
 			maxFilesChanged: z.number().int().positive().default(25),
 			maxLinesChanged: z.number().int().positive().default(1000),
-			maxRejections: z.number().int().min(1).default(2),
+			maxRejections: z.number().int().min(1).default(4),
 			maxCostUsdPerTicket: z.number().positive().optional(),
 			maxCostUsdPerMolecule: z.number().positive().optional(),
 			maxTokensPerMolecule: z.number().int().positive().optional(),
