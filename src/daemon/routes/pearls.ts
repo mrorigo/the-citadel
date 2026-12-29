@@ -33,6 +33,7 @@ async function handlePearlReadWriteRoutes(
 			runtime?: "ai-sdk" | "acp" | "docker-sandbox" | "remote";
 			acpPreset?: "claude-code" | "codex" | "gemini" | "opencode" | "ollama-opencode";
 			model?: string;
+			autoLand?: boolean;
 			proofs?: Array<{
 				kind: "command" | "file" | "pr" | "manual";
 				label: string;
@@ -51,6 +52,9 @@ async function handlePearlReadWriteRoutes(
 				acpPreset: body.acpPreset,
 				model: body.model,
 			};
+		}
+		if (body.autoLand === true) {
+			context.auto_land = true;
 		}
 		if (Array.isArray(body.proofs) && body.proofs.length > 0) {
 			context.required_proofs = body.proofs.map((p) => ({

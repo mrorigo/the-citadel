@@ -1404,6 +1404,38 @@ export class CitadelMcpHandler {
 				}
 				await pearls.addComment(pearlId, `Approved: ${note}`);
 
+				// O2: Auto-land standalone Quick Task worktree onto base branch if opted in
+				let autoLanded: { baseBranch: string; headSha?: string } | undefined;
+				if (
+					!current.parent &&
+					current.context?.auto_land === true &&
+					worktrees
+				) {
+					const standaloneWt = worktrees.get(pearlId);
+					if (standaloneWt && standaloneWt.status === "active") {
+						const autoRes = worktrees.landLocal(pearlId, {
+							strategy: "ff-only",
+							cleanup: true,
+							fetch: false,
+						});
+						if (autoRes.ok) {
+							autoLanded = { baseBranch: autoRes.baseBranch, headSha: autoRes.headSha };
+							if (autoRes.cleaned) {
+								conductor.emitEvent("worktree:cleaned", { moleculeId: pearlId });
+							}
+							await pearls.addComment(
+								pearlId,
+								`Auto-landed standalone worktree onto \`${autoRes.baseBranch}\` (${autoRes.headSha?.slice(0, 8) || "HEAD"}).`,
+							);
+						} else {
+							await pearls.addComment(
+								pearlId,
+								`Auto-land skipped (${autoRes.error || "conflict"}) — worktree remains active for manual landing.`,
+							);
+						}
+					}
+				}
+
 				// O4: Optionally auto-draft a Brain lesson candidate when enabled in autonomy config
 				const rejectionCount = Number(current.context?.rejection_count || 0);
 				const lastFeedback =
@@ -1438,7 +1470,12 @@ export class CitadelMcpHandler {
 				}
 
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
-				return { status: "done", pearl: updated, ...(lessonId ? { lessonCandidate: lessonId } : {}) };
+				return {
+					status: "done",
+					pearl: updated,
+					...(lessonId ? { lessonCandidate: lessonId } : {}),
+					...(autoLanded ? { autoLanded } : {}),
+				};
 			}
 
 			case "reject_work": {
