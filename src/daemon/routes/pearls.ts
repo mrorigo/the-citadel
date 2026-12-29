@@ -285,7 +285,14 @@ async function handlePearlActionRoutes(
 			`Decision resolved by ${resolution.resolved_by}: ${body.optionId || body.freeText || "(empty)"}`,
 		);
 
-		if (body.recordAdr) {
+		const isOperationalEscalation =
+			isStuckDecision ||
+			pendingMeta?.source === "gatekeeper_rejection" ||
+			Boolean(pendingMeta?.question?.startsWith("Gatekeeper rejected this"));
+		const shouldRecordAdr =
+			body.recordAdr === true && (!isOperationalEscalation || Boolean(body.freeText?.trim()));
+
+		if (shouldRecordAdr) {
 			const pending = existingContext.pending_decision as
 				| { question?: string; context_refs?: string[] }
 				| undefined;

@@ -1222,14 +1222,20 @@ export class CitadelMcpHandler {
 				});
 				await pearls.addComment(pearlId, `Approved: ${note}`);
 
-				// O4: Auto-draft a Brain lesson candidate when a ticket succeeds after Gatekeeper rejection
+				// O4: Optionally auto-draft a Brain lesson candidate when enabled in autonomy config
 				const rejectionCount = Number(current.context?.rejection_count || 0);
 				const lastFeedback =
 					typeof current.context?.last_rejection_feedback === "string"
 						? current.context.last_rejection_feedback
 						: "";
+				let autoDraftLessons = false;
+				try {
+					autoDraftLessons = getConfig().autonomy?.autoDraftGatekeeperLessons === true;
+				} catch {
+					// Default off when config not loaded
+				}
 				let lessonId: string | undefined;
-				if (rejectionCount > 0 && lastFeedback && brainRootDir) {
+				if (autoDraftLessons && rejectionCount > 0 && lastFeedback && brainRootDir) {
 					try {
 						const brain = new BrainIndex(brainRootDir);
 						try {
@@ -1284,6 +1290,7 @@ export class CitadelMcpHandler {
 							last_rejection_feedback: feedback,
 							rejection_history: prevHistory,
 							pending_decision: {
+								source: "gatekeeper_rejection",
 								question: `Gatekeeper rejected this ticket ${nextRejections} times. Latest feedback: ${feedback}`,
 								options: [
 									{ id: "approve", label: "Approve anyway", rationale: "Accept current work and move forward" },

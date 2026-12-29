@@ -207,8 +207,8 @@ export class BrainIndex {
 	public listEntries(options?: { includeLessons?: boolean }): BrainEntry[] {
 		this.syncFromDisk();
 		const sql = options?.includeLessons
-			? "SELECT * FROM brain_entries ORDER BY kind ASC, slug ASC"
-			: "SELECT * FROM brain_entries WHERE kind != 'lessons' ORDER BY kind ASC, slug ASC";
+			? "SELECT * FROM brain_entries ORDER BY kind ASC, CASE WHEN kind = 'concepts' THEN slug END ASC, slug DESC"
+			: "SELECT * FROM brain_entries WHERE kind != 'lessons' ORDER BY kind ASC, CASE WHEN kind = 'concepts' THEN slug END ASC, slug DESC";
 		const rows = this.db.query(sql).all() as Array<{
 			id: string;
 			kind: string;
@@ -311,8 +311,15 @@ export class BrainIndex {
 		mkdirSync(decisionsDir, { recursive: true });
 
 		const datePrefix = new Date().toISOString().slice(0, 10);
-		const slug = `${datePrefix}-${slugify(opts.slug || opts.title)}`;
-		const filePath = join(decisionsDir, `${slug}.md`);
+		const baseSlug = `${datePrefix}-${slugify(opts.slug || opts.title)}`;
+		let slug = baseSlug;
+		let filePath = join(decisionsDir, `${slug}.md`);
+		let suffix = 2;
+		while (existsSync(filePath)) {
+			slug = `${baseSlug}-${suffix}`;
+			filePath = join(decisionsDir, `${slug}.md`);
+			suffix++;
+		}
 
 		const frontmatter = yaml.dump({
 			title: opts.title,
