@@ -380,6 +380,9 @@ export class GoalRunner {
 				context: {
 					phase_key: phase.key,
 					phase_title: phase.title,
+					phase_scope: phase.scope,
+					exit_criteria: phase.exitCriteria || "",
+					spec_sections: phase.specSections || [],
 					worktree_molecule_id: goal.id,
 					...(worktreeRecord ? { worktree_branch: worktreeRecord.branch } : {}),
 					...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
@@ -427,6 +430,9 @@ export class GoalRunner {
 					role: "architect",
 					phase_key: phase.key,
 					phase_title: phase.title,
+					phase_scope: phase.scope,
+					exit_criteria: phase.exitCriteria || "",
+					spec_sections: phase.specSections || [],
 					phase_gate_id: gate.id,
 					goal_id: goal.id,
 					goal_slug: slug,
@@ -480,6 +486,7 @@ export class GoalRunner {
 				context: {
 					role: "integrator",
 					worktree_molecule_id: goal.id,
+					commands: req.commands || {},
 					...(worktreeRecord ? { worktree_branch: worktreeRecord.branch } : {}),
 					...(req.autonomyPreset ? { autonomy_preset: req.autonomyPreset } : {}),
 				},
@@ -539,6 +546,18 @@ export class GoalRunner {
 			planPearl.parent ||
 			"";
 		const phaseKey = typeof ctx.phase_key === "string" ? ctx.phase_key : planPearl.id;
+		const phaseTitle = typeof ctx.phase_title === "string" ? ctx.phase_title : phaseKey;
+		const phaseScope = typeof ctx.phase_scope === "string" ? ctx.phase_scope : "";
+		const exitCriteria = typeof ctx.exit_criteria === "string" ? ctx.exit_criteria : "";
+		const specSections = Array.isArray(ctx.spec_sections) ? (ctx.spec_sections as string[]) : [];
+		const specPath = typeof ctx.spec_path === "string" ? ctx.spec_path : "SPEC.md";
+		const stack = typeof ctx.stack === "string" ? ctx.stack : "auto";
+		const commands =
+			ctx.commands && typeof ctx.commands === "object"
+				? (ctx.commands as Record<string, string>)
+				: {};
+		const isRemediation = Boolean(planPearl.labels?.includes("step:verify_phase"));
+		const auditRound = Number(ctx.audit_round || 0) + 1;
 		const goalSlug = typeof ctx.goal_slug === "string" ? ctx.goal_slug : "goal";
 		const worktreeBranch = typeof ctx.worktree_branch === "string" ? ctx.worktree_branch : undefined;
 		const autonomyPreset =
@@ -599,7 +618,105 @@ export class GoalRunner {
 			}
 		}
 
-		// Release cooked child tickets and clear phase:awaiting-expansion on the gate
+		// Attach an active Phase Integration Audit (`step:verify_phase`) depending on all leaf tickets
+		// of this phase (or remediation slice) so Phase N+1 cannot start until integration & invariants pass.
+		const referencedKeys = new Set<string>();
+		for (const spec of specs) {
+			for (const dep of spec.dependsOn || []) referencedKeys.add(dep);
+		}
+		const leafTicketIds = specs
+			.filter((s) => !referencedKeys.has(s.key))
+			.map((s) => ticketIds[s.key])
+			.filter((id): id is string => Boolean(id));
+
+		const verifyOutputSchema = {
+			type: "object",
+			required: ["verdict", "summary", "findings", "tickets"],
+			properties: {
+				verdict: { type: "string" },
+				summary: { type: "string" },
+				findings: { type: "array" },
+				tickets: {
+					type: "array",
+					items: {
+						type: "object",
+						required: ["key", "title", "description"],
+					},
+				},
+			},
+		};
+		const commandsHint =
+			Object.keys(commands).length > 0
+				? Object.entries(commands)
+						.map(([k, v]) => `- ${k}: \`${v}\``)
+						.join("\n")
+				: "- Use the workspace test/typecheck/lint commands from AGENTS.md";
+		const verifyDesc = [
+			`Perform an adversarial, read-only **Phase Integration Audit** for **Phase ${phaseKey}: ${phaseTitle}**${isRemediation ? ` (Re-verify round #${auditRound})` : ""}.`,
+			"",
+			`- Spec file: \`${specPath}\``,
+			specSections.length > 0 ? `- Phase spec sections: ${specSections.join(", ")}` : "",
+			phaseScope ? `- Phase scope: ${phaseScope}` : "",
+			exitCriteria ? `- Phase exit criteria: ${exitCriteria}` : "",
+			"",
+			"## Audit Checklist (Read-Only — Do NOT Edit Files)",
+			"1. **End-to-End Wiring (No Island Modules):** Verify that every new module, config field, public option, route, UI control, or API surface added in this phase is actually wired through the project's **real production entrypoints** (not left behind `::default()` bypasses, dead config parsers, or stubbed trait methods).",
+			"2. **Project Invariants:** Check `.citadel/brain/concepts/invariants.md` (and `architecture.md`) and verify no ticket in this phase violated a cross-cutting invariant (isolation, security, immutability, fail-closed validation, etc.).",
+			"3. **Docs, Schemas & Help Consistency:** Verify companion docs, schemas, manifests, and help text match the actual implementation.",
+			"4. **Exit Criteria:** Confirm the phase's exit criteria are met on the assembled worktree, not only in isolated unit tests.",
+			"",
+			"## Output Contract",
+			"Call `submit_work` with `noChangesRequired: true` and `output` JSON:",
+			"- If everything passes: `{ \"verdict\": \"pass\", \"summary\": \"...\", \"findings\": [], \"tickets\": [] }`.",
+			"- If real wiring/invariant gaps remain: `{ \"verdict\": \"remediate\", \"summary\": \"...\", \"findings\": [\"...\"], \"tickets\": [{ \"key\": \"...\", \"title\": \"...\", \"description\": \"...\", \"dependsOn\": [], \"affected_files\": [...], \"proofs\": [...] }] }` with **1-3 surgical remediation tickets** (including runnable command proofs):",
+			commandsHint,
+		]
+			.filter(Boolean)
+			.join("\n");
+
+		const verifyTitle = isRemediation
+			? `Phase Integration Audit (Round ${auditRound}): ${phaseTitle}`
+			: `Phase Integration Audit: ${phaseTitle}`;
+		const verifyPearl = await this.pearls.create(verifyTitle, {
+			parent: gateId,
+			assignee: "architect",
+			priority: 2,
+			description: verifyDesc,
+			labels: [
+				`goal:${goalSlug}`,
+				"tag:planning",
+				"step:verify_phase",
+				"phase:verify",
+				`phase:${phaseKey}`,
+				"molecule:cooking",
+			],
+			context: {
+				role: "architect",
+				phase_key: phaseKey,
+				phase_title: phaseTitle,
+				phase_scope: phaseScope,
+				exit_criteria: exitCriteria,
+				spec_sections: specSections,
+				phase_gate_id: gateId,
+				goal_id: goalId,
+				goal_slug: goalSlug,
+				worktree_molecule_id: goalId,
+				audit_round: auditRound,
+				...(worktreeBranch ? { worktree_branch: worktreeBranch } : {}),
+				...(autonomyPreset ? { autonomy_preset: autonomyPreset } : {}),
+				spec_path: specPath,
+				stack,
+				commands,
+				output_schema: verifyOutputSchema,
+			},
+		});
+		for (const leafId of leafTicketIds) {
+			await this.pearls.addDependency(verifyPearl.id, leafId);
+		}
+		ticketIds[`verify:${phaseKey}`] = verifyPearl.id;
+		cookingIds.push(verifyPearl.id);
+
+		// Release cooked child tickets and clear awaiting labels on the gate
 		for (const childId of cookingIds) {
 			await this.pearls.update(childId, {
 				// @ts-expect-error remove_labels is supported by PearlsClient.update
@@ -608,7 +725,7 @@ export class GoalRunner {
 		}
 		await this.pearls.update(gateId, {
 			// @ts-expect-error remove_labels is supported by PearlsClient.update
-			remove_labels: ["phase:awaiting-expansion"],
+			remove_labels: ["phase:awaiting-expansion", "phase:awaiting-remediation"],
 		});
 
 		logger.info(

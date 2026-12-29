@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.23.0] - 2026-12-29
+
+### Added
+- **Active Phase Integration Gates (`step:verify_phase`) & Remediation Slices**: `GoalRunner.expandPhase()` now appends a read-only `Phase Integration Audit` depending on each phase's leaf tickets, checking end-to-end wiring into production entrypoints, `.citadel/brain/concepts/invariants.md`, companion docs/schemas, and phase exit criteria. Failing audits emit 1–3 targeted remediation tickets that hold the `Phase Gate` open (`phase:awaiting-remediation`) and re-verify on completion.
+- **Persistent Project Invariants (`invariants.md`)**: `POST /api/goals/from-plan` seeds `.citadel/brain/concepts/invariants.md` alongside `architecture.md` so every phase inherits cross-cutting invariants.
+- **Clean-Checkout Integration Gate**: Added `WorktreeManager.verifyBranchInCleanCheckout()` (running `setupCommand` when configured) and wired it into `land_worktree` to catch worktree-only untracked dependency leaks before landing onto `main`.
+- **Standalone Quick Task Auto-Land**: Added `autoLand` support on `POST /api/pearls` and automatic fast-forward landing on `approve_work`.
+- **Multi-Rejection Full-Contract Reminder**: Injects a full-contract re-check reminder into the Gatekeeper prompt when `rejection_count >= 2`.
+
 ## [0.22.3] - 2026-12-29
 
 ### Added

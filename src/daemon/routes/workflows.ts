@@ -126,16 +126,29 @@ export async function handleWorkflowRoutes(
 					? `# Architecture\n\n${plan.analysis.architecture.trim()}`
 					: "";
 
-		// Optionally seed .citadel/brain/concepts/architecture.md
+		// Optionally seed .citadel/brain/concepts/architecture.md and invariants.md
 		let seededBrainPath: string | undefined;
-		if (body.seedBrain !== false && archMd) {
+		let seededInvariantsPath: string | undefined;
+		const invariantsMd =
+			typeof plan.invariants_md === "string" && plan.invariants_md.trim()
+				? plan.invariants_md.trim()
+				: "";
+		if (body.seedBrain !== false && (archMd || invariantsMd)) {
 			const brain = new BrainIndex(ctx.brainRootDir);
 			try {
 				const title = String(plan.title || plan.goal || sourcePearl?.title || "Architecture");
-				const md = archMd.startsWith("---")
-					? archMd
-					: `---\ntitle: ${title} Architecture\ntags:\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${archMd}\n`;
-				seededBrainPath = brain.writeEntry("concepts", "architecture", md);
+				if (archMd) {
+					const md = archMd.startsWith("---")
+						? archMd
+						: `---\ntitle: ${title} Architecture\ntags:\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${archMd}\n`;
+					seededBrainPath = brain.writeEntry("concepts", "architecture", md);
+				}
+				if (invariantsMd) {
+					const invMd = invariantsMd.startsWith("---")
+						? invariantsMd
+						: `---\ntitle: ${title} Project Invariants\ntags:\n  - invariants\n  - architecture\n  - prd\n${sourcePearl ? `pearl_id: ${sourcePearl.id}\n` : ""}---\n\n${invariantsMd}\n`;
+					seededInvariantsPath = brain.writeEntry("concepts", "invariants", invMd);
+				}
 			} finally {
 				brain.close();
 			}
@@ -231,7 +244,10 @@ export async function handleWorkflowRoutes(
 			}
 
 			ctx.conductor.emitEvent("pearl:updated", { pearlId: created.goalId });
-			return ctx.json({ ...created, staggered: true, seededBrainPath, seededAgentsMd }, 201);
+			return ctx.json(
+				{ ...created, staggered: true, seededBrainPath, seededInvariantsPath, seededAgentsMd },
+				201,
+			);
 		}
 
 		const rawTickets = (plan.tickets as Array<Record<string, any>>).filter(

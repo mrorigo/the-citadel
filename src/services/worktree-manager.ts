@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { logger } from "../core/logger";
 import {
@@ -62,6 +63,7 @@ export class WorktreeManager {
 	private worktreesRoot: string;
 	private db: Database;
 	private basePort: number;
+	private setupCommand?: string;
 	private slotPool: WorktreeSlotPool;
 
 	constructor(options: WorktreeManagerOptions = {}) {
@@ -73,6 +75,7 @@ export class WorktreeManager {
 		mkdirSync(dirname(dbPath), { recursive: true });
 		this.db = new Database(dbPath);
 		this.basePort = options.basePort ?? 4200;
+		this.setupCommand = options.setupCommand;
 		this.slotPool = new WorktreeSlotPool(
 			this.repoRoot,
 			this.worktreesRoot,
@@ -369,6 +372,76 @@ export class WorktreeManager {
 
 	public releaseTaskSlot(pearlId: string, options?: { deleteBranch?: boolean }): boolean {
 		return this.slotPool.release(pearlId, options);
+	}
+
+	/**
+	 * Runs `command` inside a fresh detached worktree of `branch` (no leftover untracked/gitignored
+	 * files from earlier development phases) and removes the ephemeral worktree afterward.
+	 */
+	public verifyBranchInCleanCheckout(
+		branch: string,
+		command: string,
+		options: { timeoutMs?: number } = {},
+	): { ok: boolean; exitCode: number; output: string } {
+		const tempBase = mkdtempSync(join(tmpdir(), "citadel-clean-verify-"));
+		const cleanPath = join(tempBase, "checkout");
+		const addRes = spawnSync("git", ["worktree", "add", "--detach", cleanPath, branch], {
+			cwd: this.repoRoot,
+			encoding: "utf-8",
+		});
+		if (addRes.status !== 0) {
+			rmSync(tempBase, { recursive: true, force: true });
+			return {
+				ok: false,
+				exitCode: addRes.status ?? 1,
+				output: `Failed to create clean verification checkout for ${branch}: ${(addRes.stderr || addRes.stdout || "").trim()}`,
+			};
+		}
+
+		try {
+			if (this.setupCommand) {
+				const setupRes = spawnSync(this.setupCommand, {
+					cwd: cleanPath,
+					shell: true,
+					encoding: "utf-8",
+					timeout: options.timeoutMs ?? 5 * 60 * 1000,
+				});
+				if (setupRes.status !== 0) {
+					return {
+						ok: false,
+						exitCode: setupRes.status ?? 1,
+						output: `Clean-checkout setupCommand (\`${this.setupCommand}\`) failed:\n${[
+							(setupRes.stdout || "").trim(),
+							(setupRes.stderr || "").trim(),
+						]
+							.filter(Boolean)
+							.join("\n")
+							.slice(-4000)}`,
+					};
+				}
+			}
+
+			const res = spawnSync(command, {
+				cwd: cleanPath,
+				shell: true,
+				encoding: "utf-8",
+				timeout: options.timeoutMs ?? 5 * 60 * 1000,
+			});
+			const exitCode = res.status ?? (res.error ? 1 : 0);
+			const combined = [res.error?.message, (res.stdout || "").trim(), (res.stderr || "").trim()]
+				.filter(Boolean)
+				.join("\n");
+			const output =
+				combined.length > 4000 ? `...(truncated)\n${combined.slice(-4000)}` : combined;
+			return { ok: exitCode === 0, exitCode, output };
+		} finally {
+			spawnSync("git", ["worktree", "remove", "--force", cleanPath], {
+				cwd: this.repoRoot,
+				encoding: "utf-8",
+			});
+			spawnSync("git", ["worktree", "prune"], { cwd: this.repoRoot });
+			rmSync(tempBase, { recursive: true, force: true });
+		}
 	}
 
 	public close(): void {

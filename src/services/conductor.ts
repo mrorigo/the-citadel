@@ -309,6 +309,7 @@ export class Conductor extends EventEmitter {
 									l === "formula:prd_to_roadmap" ||
 									l === "step:plan" ||
 									l === "step:plan_phase" ||
+									l === "step:verify_phase" ||
 									l === "step:analyze_prd",
 							);
 							const isReadOnlyRoleEarly =
@@ -483,6 +484,7 @@ export class Conductor extends EventEmitter {
 										l === "formula:prd_to_roadmap" ||
 										l === "step:plan" ||
 										l === "step:plan_phase" ||
+										l === "step:verify_phase" ||
 										l === "step:analyze_prd",
 								);
 								const isReadOnlyRole = this.config.agents[role]?.readOnly === true || isPlanningStep;
@@ -793,6 +795,7 @@ export class Conductor extends EventEmitter {
 											l === "formula:prd_to_roadmap" ||
 											l === "step:plan" ||
 											l === "step:plan_phase" ||
+											l === "step:verify_phase" ||
 											l === "step:analyze_prd",
 									);
 									const isReadOnlyWorker =
@@ -863,7 +866,12 @@ export class Conductor extends EventEmitter {
 										: verifiedProofs.length > 0 && remainingProofs.length === 0
 											? "All required command proofs were already mechanically verified by Citadel on this exact Git tree. Inspect the diff/code against the specification and edge cases (no need to re-run already-verified commands)."
 											: "Verify the work in this workspace (run tests/typecheck if applicable).";
-									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${verifiedProofsSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+									const priorRejections = Number(pearl.context?.rejection_count || 0);
+									const multiRejectionNote =
+										!isReadOnlyWorker && priorRejections >= 2
+											? `\n\n## Multi-Rejection Full-Contract Reminder\nThis ticket has already been rejected ${priorRejections} times. Do NOT audit only the latest rejection delta — re-verify ALL original acceptance criteria and ensure no earlier requirement was stubbed, bypassed with default values, or dropped.`
+											: "";
+									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${multiRejectionNote}${verifiedProofsSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
 									const gkSystemInstructions = await this.instructionService.buildPrompt(
 										{
@@ -1226,7 +1234,12 @@ export class Conductor extends EventEmitter {
 
 	async tryAutoCloseContainer(fresh: Pearl): Promise<boolean> {
 		if (this.config.agents.gatekeeper?.autoCloseEpics === false) return false;
-		if (fresh.labels?.includes("phase:awaiting-expansion")) return false;
+		if (
+			fresh.labels?.includes("phase:awaiting-expansion") ||
+			fresh.labels?.includes("phase:awaiting-remediation")
+		) {
+			return false;
+		}
 		const blockers = fresh.blockers || [];
 		const allPearls = await this.pearls.getAll();
 		const childrenIds = allPearls.filter((p) => p.parent === fresh.id).map((c) => c.id);

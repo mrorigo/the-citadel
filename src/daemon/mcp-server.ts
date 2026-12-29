@@ -934,6 +934,28 @@ export class CitadelMcpHandler {
 					}
 				}
 
+				// F2: Validate `step:verify_phase` verdict/tickets contract before transitioning to verify
+				if (current.labels?.includes("step:verify_phase") && output && typeof output === "object") {
+					const outRec = output as Record<string, unknown>;
+					const verdict = typeof outRec.verdict === "string" ? outRec.verdict.trim().toLowerCase() : "";
+					const remTickets = Array.isArray(outRec.tickets) ? outRec.tickets : [];
+					if (verdict !== "pass" && verdict !== "remediate") {
+						throw new Error(
+							`Phase Integration Audit output.verdict must be "pass" or "remediate" (got ${JSON.stringify(outRec.verdict)}).`,
+						);
+					}
+					if (verdict === "remediate" && remTickets.length === 0) {
+						throw new Error(
+							`Phase Integration Audit with verdict "remediate" must include 1-3 concrete tickets in output.tickets.`,
+						);
+					}
+					if (verdict === "pass" && remTickets.length > 0) {
+						throw new Error(
+							`Phase Integration Audit with verdict "pass" must have an empty output.tickets array (use verdict "remediate" to request remediation tickets).`,
+						);
+					}
+				}
+
 				// O1: Mechanically run required command proofs on submit_work with a clean-worktree tree-SHA cache.
 				// Failures return immediately to the Worker without burning a Gatekeeper session; passes are
 				// recorded as `citadel-mechanical` so the Gatekeeper can skip re-running identical commands.
@@ -1124,6 +1146,28 @@ export class CitadelMcpHandler {
 				}
 
 				if (mode === "local") {
+					// I2: Mechanical clean-checkout verification before landing onto base branch,
+					// catching worktree-local untracked dependency leaks (e.g. gitignored node_modules).
+					const pearlCommands =
+						pearl.context?.commands && typeof pearl.context.commands === "object"
+							? (pearl.context.commands as Record<string, unknown>)
+							: undefined;
+					const cleanTestCmd =
+						typeof pearlCommands?.test === "string" && pearlCommands.test.trim()
+							? pearlCommands.test.trim()
+							: undefined;
+					if (cleanTestCmd && args.skipCleanVerify !== true) {
+						const cleanCheck = worktrees.verifyBranchInCleanCheckout(
+							status.branch,
+							cleanTestCmd,
+						);
+						if (!cleanCheck.ok) {
+							throw new Error(
+								`Clean-checkout verification failed on ${status.branch} (\`${cleanTestCmd}\`, exit ${cleanCheck.exitCode}). This usually means tests depend on untracked/gitignored files only present in the worktree:\n\n${cleanCheck.output}`,
+							);
+						}
+					}
+
 					const result = worktrees.landLocal(moleculeId, {
 						baseBranch: args.baseBranch ? String(args.baseBranch) : status.baseBranch,
 						strategy: args.strategy === "squash" ? "squash" : "ff-only",
@@ -1390,6 +1434,32 @@ export class CitadelMcpHandler {
 					throw new Error(
 						`Cannot approve ${pearlId}: failed to land parallel worktree onto Goal branch: ${landRes.message || "unknown error"}`,
 					);
+				}
+
+				// F1/I1: Tag parent Phase Gate `phase:awaiting-remediation` BEFORE marking verify_phase `done`
+				// so Conductor's poll loop cannot auto-close the gate prematurely in between updates.
+				if (current.labels?.includes("step:verify_phase")) {
+					const out = (current.output || {}) as Record<string, unknown>;
+					const verdict = typeof out.verdict === "string" ? out.verdict.toLowerCase() : "";
+					const remTickets = Array.isArray(out.tickets) ? out.tickets : [];
+					const gateId =
+						typeof current.context?.phase_gate_id === "string"
+							? current.context.phase_gate_id
+							: current.parent;
+					if (gateId && (verdict === "remediate" || remTickets.length > 0)) {
+						const gatePearl = await pearls.get(gateId).catch(() => null);
+						if (gatePearl) {
+							const nextGateLabels = Array.from(
+								new Set([...(gatePearl.labels || []), "phase:awaiting-remediation"]),
+							);
+							const updatedGate = await pearls.update(gateId, { labels: nextGateLabels });
+							await pearls.addComment(
+								gateId,
+								`Phase Integration Audit requested remediation (${remTickets.length} ticket${remTickets.length === 1 ? "" : "s"}) — gate held open until resolved.`,
+							);
+							conductor.emitEvent("pearl:updated", { pearlId: gateId, pearl: updatedGate });
+						}
+					}
 				}
 
 				const updated = await pearls.update(pearlId, {
