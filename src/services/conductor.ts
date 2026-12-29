@@ -29,7 +29,7 @@ import type { RunnerHub } from "../daemon/runner-hub";
 import { getMCPService } from "./mcp";
 import { DataPiper } from "./piper";
 import { StuckWorkSweeper } from "./stuck-sweeper";
-import type { WorktreeManager } from "./worktree-manager";
+import type { WorktreeManager, LandSlotResult } from "./worktree-manager";
 
 export type ConductorEventType =
 	| "conductor:status"
@@ -52,6 +52,142 @@ export interface ConductorEvent {
 	[key: string]: unknown;
 }
 
+const OPERATIONAL_DECISION_OPTIONS = new Set([
+	"retry",
+	"reset",
+	"requeue",
+	"abort",
+	"send_back",
+	"resume",
+]);
+
+export function formatHumanDecisionsSection(
+	context?: Record<string, unknown> | null,
+): string {
+	if (!context) return "";
+	const rawList = Array.isArray(context.decisions)
+		? (context.decisions as Array<Record<string, unknown>>)
+		: context.last_decision && typeof context.last_decision === "object"
+			? [context.last_decision as Record<string, unknown>]
+			: [];
+
+	const meaningful = rawList.filter((d) => {
+		const optionId = typeof d.option_id === "string" ? d.option_id.trim() : "";
+		const freeText = typeof d.free_text === "string" ? d.free_text.trim() : "";
+		if (!optionId && !freeText) return false;
+		if (!freeText && OPERATIONAL_DECISION_OPTIONS.has(optionId)) return false;
+		return true;
+	});
+
+	if (meaningful.length === 0) return "";
+
+	const lines = meaningful.map((d, idx) => {
+		const when = typeof d.resolved_at === "string" ? ` (${d.resolved_at.slice(0, 10)})` : "";
+		const by = typeof d.resolved_by === "string" ? d.resolved_by : "human";
+		const question = typeof d.question === "string" && d.question.trim() ? d.question.trim() : "";
+		const optionId = typeof d.option_id === "string" ? d.option_id.trim() : "";
+		const optionLabel = typeof d.option_label === "string" ? d.option_label.trim() : "";
+		const freeText = typeof d.free_text === "string" ? d.free_text.trim() : "";
+		const answer = freeText
+			? freeText
+			: optionLabel && optionLabel !== optionId
+				? `${optionId} — ${optionLabel}`
+				: optionId;
+		return question
+			? `${idx + 1}. **Q:** ${question}\n   **Decision (${by}${when}):** ${answer}`
+			: `${idx + 1}. **Decision (${by}${when}):** ${answer}`;
+	});
+
+	return `## Human Decisions (Authoritative)\nThe human operator has explicitly made the following decisions on this ticket. **These decisions override any conflicting requirements in the original ticket description, repository contributor guidance, or prior Gatekeeper rejections.**\n\n${lines.join("\n")}`;
+}
+
+export function formatHumanFollowUpsSection(
+	context?: Record<string, unknown> | null,
+): string {
+	if (!context) return "";
+	const entries: string[] = [];
+	const history = Array.isArray(context.follow_ups)
+		? (context.follow_ups as Array<{ author?: string; message?: string; created_at?: string }>)
+		: [];
+	for (const item of history) {
+		if (typeof item?.message === "string" && item.message.trim()) {
+			const when = typeof item.created_at === "string" ? ` (${item.created_at.slice(0, 10)})` : "";
+			const author = typeof item.author === "string" ? item.author : "human";
+			entries.push(`- **${author}${when}:** ${item.message.trim()}`);
+		}
+	}
+	const latest = typeof context.follow_up_message === "string" ? context.follow_up_message.trim() : "";
+	if (latest && !entries.some((e) => e.includes(latest))) {
+		entries.push(`- **human:** ${latest}`);
+	}
+	if (entries.length === 0) return "";
+	return `## Human Follow-Up Guidance (Authoritative)\nThe human operator provided the following follow-up instructions or scope waivers on this ticket. **Honor these instructions even if they relax or override earlier acceptance criteria or prior rejections.**\n\n${entries.join("\n")}`;
+}
+
+const HIGH_CONTENTION_MANIFESTS = new Set([
+	"cargo.toml",
+	"cargo.lock",
+	"package.json",
+	"bun.lock",
+	"bun.lockb",
+	"pnpm-lock.yaml",
+	"package-lock.json",
+	"yarn.lock",
+	"pyproject.toml",
+	"uv.lock",
+	"tsconfig.json",
+]);
+
+function normalizeAffectedPath(raw: string): string {
+	return raw.trim().replace(/^\.\//, "").replace(/\/+$/, "");
+}
+
+function isHighContentionFile(path: string): boolean {
+	const normalized = normalizeAffectedPath(path).toLowerCase();
+	const base = normalized.split("/").pop() || normalized;
+	return HIGH_CONTENTION_MANIFESTS.has(base);
+}
+
+function affectedPathsOverlap(a: string, b: string): boolean {
+	const na = normalizeAffectedPath(a);
+	const nb = normalizeAffectedPath(b);
+	if (!na || !nb) return true;
+	if (na === nb) return true;
+	return na.startsWith(`${nb}/`) || nb.startsWith(`${na}/`);
+}
+
+export function extractAffectedFiles(pearl: Pearl): string[] {
+	const raw = pearl.context?.affected_files;
+	if (!Array.isArray(raw)) return [];
+	return raw
+		.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+		.map(normalizeAffectedPath);
+}
+
+/**
+ * Conservative disjoint-file check for parallel slot execution on the same Goal.
+ * Tickets without declared `affected_files` or touching high-contention root manifests
+ * are serialized to avoid blind merge conflicts.
+ */
+export function canRunInParallelWith(candidate: Pearl, activePearls: Pearl[]): boolean {
+	if (activePearls.length === 0) return true;
+	const candidateFiles = extractAffectedFiles(candidate);
+	if (candidateFiles.length === 0) return false;
+	if (candidateFiles.some(isHighContentionFile)) return false;
+
+	for (const active of activePearls) {
+		const activeFiles = extractAffectedFiles(active);
+		if (activeFiles.length === 0) return false;
+		if (activeFiles.some(isHighContentionFile)) return false;
+		for (const cf of candidateFiles) {
+			for (const af of activeFiles) {
+				if (affectedPathsOverlap(cf, af)) return false;
+			}
+		}
+	}
+	return true;
+}
+
 export class Conductor extends EventEmitter {
 	private isRunning = false;
 	private routerGeneration = 0;
@@ -68,6 +204,7 @@ export class Conductor extends EventEmitter {
 	private queue: WorkQueue;
 	private runtimes: RuntimeRegistry;
 	private worktrees?: WorktreeManager;
+	private projectRoot: string;
 	private selfMcpServer?: RuntimeMcpServerConfig;
 	private stuckSweeper: StuckWorkSweeper;
 	private instructionService: InstructionService;
@@ -76,7 +213,8 @@ export class Conductor extends EventEmitter {
 	private telemetry = new Map<string, RuntimeTelemetry>();
 	private runEvidence = new Map<string, ActiveRunEvidence>();
 	private lastRunDelta = new Map<string, string>();
-	private activeWorktreeLocks = new Set<string>();
+	private primaryWorktreeLocks = new Set<string>();
+	private parallelSlotPearlIds = new Set<string>();
 	private activeRunControllers = new Map<string, AbortController>();
 	private decisionPausedRuns = new Set<string>();
 	private activityStore?: ActivityStore;
@@ -88,6 +226,7 @@ export class Conductor extends EventEmitter {
 		PoolClass: typeof WorkerPool = WorkerPool,
 		runtimes?: RuntimeRegistry,
 		worktrees?: WorktreeManager,
+		projectRoot?: string,
 	) {
 		super();
 		this.pearls = pearls || getPearls();
@@ -95,6 +234,7 @@ export class Conductor extends EventEmitter {
 		this.config = config || getConfig();
 		this.runtimes = runtimes || new RuntimeRegistry();
 		this.worktrees = worktrees;
+		this.projectRoot = projectRoot || process.cwd();
 		this.stuckSweeper = new StuckWorkSweeper(this.pearls, this.queue, {
 			staleHeartbeatMs: (this.config.autonomy?.staleHeartbeatSeconds ?? 120) * 1000,
 			maxStaleRecoveries: this.config.autonomy?.maxStaleRecoveries ?? 1,
@@ -184,10 +324,32 @@ export class Conductor extends EventEmitter {
 								(formula?.isolation === "worktree" ||
 									(this.config.worktree?.enabled === true && !isReadOnlyRoleEarly));
 
-							if (existingSharedWt && existingSharedWt.status === "active") {
+							let usingParallelSlot = false;
+							if (
+								this.worktrees &&
+								!isReadOnlyRoleEarly &&
+								(this.parallelSlotPearlIds.has(ticket.pearl_id) ||
+									Boolean(this.worktrees.getTaskSlot(ticket.pearl_id)))
+							) {
+								const maxSlots = Math.min(
+									this.config.worktree?.parallelSlots ?? 3,
+									this.config.agents[role]?.maxWorkers ?? 3,
+								);
+								const slot = this.worktrees.acquireTaskSlot(
+									worktreeMoleculeId,
+									ticket.pearl_id,
+									maxSlots,
+								);
+								if (slot) {
+									workspacePath = slot.path;
+									usingParallelSlot = true;
+								}
+							}
+
+							if (!usingParallelSlot && existingSharedWt && existingSharedWt.status === "active") {
 								// Reuse the shared Goal worktree (including for staggered step:plan_phase architects inspecting prior phases' code)
 								workspacePath = existingSharedWt.path;
-							} else if (needsWorktree && this.worktrees) {
+							} else if (!usingParallelSlot && needsWorktree && this.worktrees) {
 								const wt = this.worktrees.provision(worktreeMoleculeId, pearl.title, {
 									setupCommand: this.config.worktree?.setupCommand,
 								});
@@ -267,6 +429,11 @@ export class Conductor extends EventEmitter {
 									prompt = `# GATEKEEPER REJECTION FEEDBACK (FIX BEFORE RESUBMITTING)\nYour previous submission was rejected by the Gatekeeper for the following reason:\n\n> ${lastRejection.trim()}${historyBlock}\n\nAddress EVERY point above, run all required tests/proofs until green, commit your changes atomically, and call \`submit_work\`.\n\n${prompt}`;
 								}
 
+								const humanDecisionsSection = formatHumanDecisionsSection(pearl.context);
+								if (humanDecisionsSection) {
+									prompt = `${humanDecisionsSection}\n\n${prompt}`;
+								}
+
 								const followUp = pearl.context?.follow_up_message;
 								if (typeof followUp === "string" && followUp.trim().length > 0) {
 									prompt = `# HUMAN FOLLOW-UP FEEDBACK\n${followUp.trim()}\n\n${prompt}`;
@@ -294,6 +461,7 @@ export class Conductor extends EventEmitter {
 											pearlId: ticket.pearl_id,
 											labels: pearl.labels,
 											workspacePath,
+											projectRoot: this.projectRoot,
 											context: { ...(pearl.context || {}), pearl },
 										},
 										`You are a ${role}. Execute the request.`,
@@ -326,7 +494,9 @@ export class Conductor extends EventEmitter {
 									startedAt: Date.now(),
 								});
 
-								this.activeWorktreeLocks.add(worktreeMoleculeId);
+								if (!usingParallelSlot) {
+									this.primaryWorktreeLocks.add(worktreeMoleculeId);
+								}
 								this.decisionPausedRuns.delete(ticket.pearl_id);
 								const MAX_ACP_CONTINUATIONS = runtime.name === "acp" ? 2 : 0;
 								let currentPrompt = prompt;
@@ -506,7 +676,9 @@ export class Conductor extends EventEmitter {
 							} finally {
 								this.activeRunControllers.delete(ticket.pearl_id);
 								this.decisionPausedRuns.delete(ticket.pearl_id);
-								this.activeWorktreeLocks.delete(worktreeMoleculeId);
+								if (!usingParallelSlot) {
+									this.primaryWorktreeLocks.delete(worktreeMoleculeId);
+								}
 							}
 						},
 						this.queue,
@@ -569,8 +741,12 @@ export class Conductor extends EventEmitter {
 							}
 
 							try {
+								const humanDecisionsSection = formatHumanDecisionsSection(pearl.context);
+								const humanFollowUpsSection = formatHumanFollowUpsSection(pearl.context);
 								const verifyPrompt = [
 									`# Verify submitted work: ${pearl.title}`,
+									humanDecisionsSection ? `\n${humanDecisionsSection}` : "",
+									humanFollowUpsSection ? `\n${humanFollowUpsSection}` : "",
 									pearl.description ? `\n## Task Description\n${pearl.description}` : "",
 									pearl.acceptance_test ? `\n## Acceptance Test\nYou MUST evaluate against this criterion:\n${pearl.acceptance_test}` : "",
 									pearl.labels?.some((l) => l.startsWith("step:"))
@@ -592,8 +768,13 @@ export class Conductor extends EventEmitter {
 											pearl.context.worktree_molecule_id) ||
 										pearl.parent ||
 										pearl.id;
+									const slot = this.worktrees?.getTaskSlot(ticket.pearl_id);
 									const wt = this.worktrees?.get(moleculeId);
-									const workspacePath = wt && wt.status === "active" ? wt.path : process.cwd();
+									const workspacePath = slot
+										? slot.path
+										: wt && wt.status === "active"
+											? wt.path
+											: process.cwd();
 									const mcpServers: RuntimeMcpServerConfig[] = [];
 									if (this.selfMcpServer?.url) {
 										const sep = this.selfMcpServer.url.includes("?") ? "&" : "?";
@@ -646,6 +827,18 @@ export class Conductor extends EventEmitter {
 											: "";
 									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
+									const gkSystemInstructions = await this.instructionService.buildPrompt(
+										{
+											role: gkRole,
+											pearlId: ticket.pearl_id,
+											labels: pearl.labels,
+											workspacePath,
+											projectRoot: this.projectRoot,
+											context: { ...(pearl.context || {}), pearl },
+										},
+										`You are ${gkRole}, an impartial verification gatekeeper.`,
+									);
+
 									this.updateTelemetry(ticket.pearl_id, {
 										state: "starting",
 										role: gkRole,
@@ -657,6 +850,7 @@ export class Conductor extends EventEmitter {
 										pearl,
 										role: gkRole,
 										prompt: acpVerifyPrompt,
+										systemInstructions: gkSystemInstructions,
 										workspacePath,
 										model: gkCfg.model,
 										effort: gkCfg.effort,
@@ -1084,6 +1278,23 @@ export class Conductor extends EventEmitter {
 		return false;
 	}
 
+	public async landParallelWorktreeIfNeeded(pearlId: string): Promise<LandSlotResult> {
+		if (!this.worktrees) {
+			this.parallelSlotPearlIds.delete(pearlId);
+			return { ok: true, mode: "direct" };
+		}
+		const res = await this.worktrees.landTaskSlot(pearlId);
+		if (res.ok) {
+			this.parallelSlotPearlIds.delete(pearlId);
+		}
+		return res;
+	}
+
+	public releaseParallelSlot(pearlId: string, deleteBranch = false): void {
+		this.worktrees?.releaseTaskSlot(pearlId, { deleteBranch });
+		this.parallelSlotPearlIds.delete(pearlId);
+	}
+
 	private resolveWorktreeKey(pearl: Pearl): string | null {
 		if (typeof pearl.context?.worktree_molecule_id === "string" && pearl.context.worktree_molecule_id) {
 			return pearl.context.worktree_molecule_id;
@@ -1092,30 +1303,46 @@ export class Conductor extends EventEmitter {
 	}
 
 	private async routeReadyPearls(readyPearls: Pearl[]) {
-		// Serialize mutating work per shared worktree so concurrent workers (and Gatekeeper
-		// verifications) never race on .git/index.lock, Cargo target/, or dirty files.
-		const busyWorktrees = new Set<string>(this.activeWorktreeLocks);
+		// Track active work per Goal worktree so disjoint leaf tickets can run concurrently
+		// in warm worktree slots while overlapping or manifest-touching tickets stay serialized.
+		const primaryBusy = new Set<string>(this.primaryWorktreeLocks);
+		const activeByWorktree = new Map<string, Pearl[]>();
+		const seenActiveIds = new Set<string>();
+
+		const registerActive = (p: Pearl) => {
+			if (seenActiveIds.has(p.id)) return;
+			seenActiveIds.add(p.id);
+			const key = this.resolveWorktreeKey(p);
+			if (!key) return;
+			const list = activeByWorktree.get(key) || [];
+			list.push(p);
+			activeByWorktree.set(key, list);
+			const inSlot =
+				this.parallelSlotPearlIds.has(p.id) || Boolean(this.worktrees?.getTaskSlot(p.id));
+			if (!inSlot) {
+				primaryBusy.add(key);
+			}
+		};
+
 		const activeTickets = [
 			...this.queue.getAllTickets("processing"),
 			...this.queue.getAllTickets("queued"),
 		];
 		for (const active of activeTickets) {
 			const p = await this.pearls.get(active.pearl_id).catch(() => null);
-			if (!p) continue;
-			const key = this.resolveWorktreeKey(p);
-			if (key) busyWorktrees.add(key);
+			if (p) registerActive(p);
 		}
 		// Also treat any pearl currently in_progress or awaiting Gatekeeper verification as holding its worktree
 		const allPearls = await this.pearls.getAll().catch(() => [] as Pearl[]);
 		for (const p of allPearls) {
 			if (p.status !== "in_progress" && p.status !== "verify") continue;
-			const key = this.resolveWorktreeKey(p);
-			if (key) busyWorktrees.add(key);
+			registerActive(p);
 		}
 
+		// Pre-fetch fresh open non-skipped candidates so we can detect 2+ disjoint waves on a Goal
+		const eligibleCandidates: Pearl[] = [];
 		for (const pearl of readyPearls) {
 			if (this.queue.getActiveTicket(pearl.id)) continue;
-
 			const fresh = await this.pearls.get(pearl.id);
 			if (fresh.status !== "open") {
 				logger.info(`[Router] Skipping ${pearl.id} (status changed to ${fresh.status})`, {
@@ -1123,16 +1350,57 @@ export class Conductor extends EventEmitter {
 				});
 				continue;
 			}
-
 			if (await this.shouldSkipReadyPearl(fresh)) continue;
+			eligibleCandidates.push(fresh);
+		}
 
+		for (const fresh of eligibleCandidates) {
+			const pearl = fresh;
 			const worktreeKey = this.resolveWorktreeKey(fresh);
-			if (worktreeKey && busyWorktrees.has(worktreeKey)) {
-				logger.debug(
-					`[Router] Deferring ${pearl.id}: shared worktree '${worktreeKey}' already has an active ticket`,
-					{ pearlId: pearl.id },
+			let plannedMode: "existing_slot" | "slot" | "primary" | null = null;
+			if (worktreeKey) {
+				const activeList = activeByWorktree.get(worktreeKey) || [];
+				const goalWt = this.worktrees?.get(worktreeKey);
+				const goalWtActive = Boolean(goalWt && goalWt.status === "active");
+				const targetRoleGuess = fresh.assignee || "worker";
+				const maxSlots = Math.min(
+					this.config.worktree?.parallelSlots ?? 3,
+					this.config.agents[targetRoleGuess]?.maxWorkers ?? 3,
 				);
-				continue;
+				const alreadyHasSlot =
+					this.parallelSlotPearlIds.has(fresh.id) ||
+					Boolean(this.worktrees?.getTaskSlot(fresh.id));
+
+				if (alreadyHasSlot) {
+					plannedMode = "existing_slot";
+				} else if (activeList.length === 0) {
+					// Fast path if alone; warm-slot wave if another disjoint peer is ready for the same Goal
+					const hasDisjointReadyPeer =
+						maxSlots > 1 &&
+						goalWtActive &&
+						eligibleCandidates.some(
+							(other) =>
+								other.id !== fresh.id &&
+								this.resolveWorktreeKey(other) === worktreeKey &&
+								canRunInParallelWith(other, [fresh]),
+						);
+					plannedMode = hasDisjointReadyPeer ? "slot" : "primary";
+				} else {
+					const canParallelize =
+						!primaryBusy.has(worktreeKey) &&
+						goalWtActive &&
+						maxSlots > 1 &&
+						activeList.length < maxSlots &&
+						canRunInParallelWith(fresh, activeList);
+					if (!canParallelize) {
+						logger.debug(
+							`[Router] Deferring ${pearl.id}: shared worktree '${worktreeKey}' busy (${activeList.length} active, primaryBusy=${primaryBusy.has(worktreeKey)})`,
+							{ pearlId: pearl.id },
+						);
+						continue;
+					}
+					plannedMode = "slot";
+				}
 			}
 
 			const piped = await this.dataPiper.pipeData(pearl.id);
@@ -1211,8 +1479,17 @@ export class Conductor extends EventEmitter {
 				pearlId: pearl.id,
 				targetRole,
 			});
+			if (worktreeKey && plannedMode) {
+				const list = activeByWorktree.get(worktreeKey) || [];
+				list.push(fresh);
+				activeByWorktree.set(worktreeKey, list);
+				if (plannedMode === "slot") {
+					this.parallelSlotPearlIds.add(fresh.id);
+				} else if (plannedMode === "primary") {
+					primaryBusy.add(worktreeKey);
+				}
+			}
 			this.queue.enqueue(pearl.id, currentPearl.priority, targetRole);
-			if (worktreeKey) busyWorktrees.add(worktreeKey);
 			this.emitEvent("ticket:queued", {
 				pearlId: pearl.id,
 				priority: currentPearl.priority,

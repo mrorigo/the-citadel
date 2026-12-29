@@ -121,9 +121,18 @@ export class WorkspaceManager {
 		const worktrees = new WorktreeManager({
 			repoRoot: projectPath,
 			basePort: config.worktree?.basePort,
+			setupCommand: config.worktree?.setupCommand,
 		});
 		const goalRunner = new GoalRunner(pearls, workflowEngine, worktrees);
-		const conductor = new Conductor(pearls, queue, config, undefined, undefined, worktrees);
+		const conductor = new Conductor(
+			pearls,
+			queue,
+			config,
+			undefined,
+			undefined,
+			worktrees,
+			projectPath,
+		);
 		conductor.setSelfMcpUrl(
 			`${this.options.getDaemonUrl()}/mcp?workspace=${encodeURIComponent(projectId)}`,
 			this.options.daemonToken,

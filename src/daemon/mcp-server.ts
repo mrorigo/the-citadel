@@ -985,6 +985,22 @@ export class CitadelMcpHandler {
 							? "pr"
 							: "local";
 
+				const lastDecision = pearl.context?.last_decision as { option_id?: string } | undefined;
+				const priorDecisions = Array.isArray(pearl.context?.decisions)
+					? (pearl.context.decisions as Array<{ option_id?: string }>)
+					: [];
+				const alreadyApprovedLand =
+					lastDecision?.option_id === "approve_land" ||
+					priorDecisions.some((d) => d?.option_id === "approve_land");
+				if (lastDecision?.option_id === "keep_branch") {
+					return {
+						ok: true,
+						mode: "kept",
+						branch: status.branch,
+						message: "Human chose to keep worktree branch for manual review without landing.",
+					};
+				}
+
 				const changedFiles = defaultGetChangedFiles(pearl, worktrees);
 				const overridePreset =
 					typeof pearl.context?.autonomy_preset === "string"
@@ -999,7 +1015,7 @@ export class CitadelMcpHandler {
 					},
 					true,
 				);
-				if (!evalRes.canAutoMerge && evalRes.requiresHumanApproval) {
+				if (!alreadyApprovedLand && !evalRes.canAutoMerge && evalRes.requiresHumanApproval) {
 					const decision = await requestHumanDecision(
 						pearlId,
 						{
@@ -1014,7 +1030,14 @@ export class CitadelMcpHandler {
 						pearls,
 						(id, dec) => conductor.emitEvent("decision:requested", { pearlId: id, decision: dec }),
 					);
-					return { ok: false, escalated: true, reason: evalRes.reason, decision };
+					conductor.pauseRunForDecision(pearlId);
+					return {
+						ok: false,
+						escalated: true,
+						reason: evalRes.reason,
+						decision,
+						message: `Escalated integration of ${status.branch} to human approval. STOP and end your turn now.`,
+					};
 				}
 
 				if (mode === "local") {
@@ -1053,6 +1076,9 @@ export class CitadelMcpHandler {
 					}
 					if (result.cleaned) {
 						conductor.emitEvent("worktree:cleaned", { moleculeId });
+					}
+					if (pearl.status === "in_progress") {
+						await pearls.update(pearlId, { status: "verify" });
 					}
 					const updated = await pearls.update(pearlId, {
 						status: "done",
@@ -1129,15 +1155,54 @@ export class CitadelMcpHandler {
 						`Cannot fail_work on ${pearlId}: pearl is paused in needs_human awaiting a human decision. End your turn and wait for human resolution.`,
 					);
 				}
-				const labels = Array.from(new Set([...(existing.labels || []), "failed"]));
+				const labels = Array.from(
+					new Set([...(existing.labels || []), "hitl", "hitl:decision", "escalation"]),
+				);
+				const pendingDecision = {
+					id: `dec-${Date.now().toString(36)}`,
+					source: "worker_failed",
+					question: `Worker reported a blocker on this ticket: ${reason}`,
+					allow_free_text: true,
+					created_at: new Date().toISOString(),
+					options: [
+						{
+							id: "retry",
+							label: "Send back to worker with guidance",
+							rationale: "Reopen the ticket for another attempt (or add custom instructions below)",
+							recommended: true,
+						},
+						{
+							id: "approve",
+							label: "Accept current work and mark done",
+							rationale: "Accept the committed work as sufficient and unblock downstream tickets",
+						},
+						{
+							id: "close_failed",
+							label: "Close ticket as failed",
+							rationale: "Mark ticket closed with the failed label",
+						},
+					],
+				};
 				const updated = await pearls.update(pearlId, {
-					status: "done",
+					status: "needs_human",
 					labels,
+					context: {
+						...(existing.context || {}),
+						pending_decision: pendingDecision,
+						last_failure_reason: reason,
+					},
 					output: { failed: true, reason },
 				});
-				await pearls.addComment(pearlId, `Work failed: ${reason}`);
+				await pearls.addComment(pearlId, `Worker reported blocker (escalated to human): ${reason}`);
+				conductor.emitEvent("decision:requested", { pearlId, decision: pendingDecision });
 				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
-				return { status: "failed", pearl: updated };
+				conductor.pauseRunForDecision(pearlId);
+				return {
+					status: "needs_human",
+					pearl: updated,
+					decision: pendingDecision,
+					message: `Escalated blocker on ${pearlId} to human review. STOP and end your turn now.`,
+				};
 			}
 
 			case "record_proof": {
@@ -1216,10 +1281,44 @@ export class CitadelMcpHandler {
 					);
 				}
 
+				// O1: If this ticket ran in a parallel warm worktree slot, serialize-rebase & fast-forward
+				// onto the Goal integration branch before marking `done` so downstream tickets see its commits.
+				const landRes = await conductor.landParallelWorktreeIfNeeded(pearlId);
+				if (!landRes.ok) {
+					if (landRes.mode === "conflict") {
+						const conflictMsg = `Merge/rebase conflict when landing onto the Goal integration branch: ${landRes.message || "conflicting edits"}. Rebase onto the latest Goal branch, resolve conflicts, rerun required proofs, commit, and call submit_work.`;
+						conductor.getQueueInstance().clearSession(pearlId);
+						const existingCtx = current.context || {};
+						const history = Array.isArray(existingCtx.rejection_history)
+							? [...(existingCtx.rejection_history as string[]), conflictMsg]
+							: [conflictMsg];
+						const requeued = await pearls.update(pearlId, {
+							status: "open",
+							context: {
+								...existingCtx,
+								last_rejection_feedback: conflictMsg,
+								rejection_history: history,
+							},
+						});
+						await pearls.addComment(pearlId, `Parallel landing conflict — returned to worker: ${conflictMsg}`);
+						conductor.emitEvent("pearl:updated", { pearlId, pearl: requeued });
+						return { status: "open", conflict: true, message: conflictMsg, pearl: requeued };
+					}
+					throw new Error(
+						`Cannot approve ${pearlId}: failed to land parallel worktree onto Goal branch: ${landRes.message || "unknown error"}`,
+					);
+				}
+
 				const updated = await pearls.update(pearlId, {
 					status: "done",
 					acceptance_test: note,
 				});
+				if (landRes.mode === "landed") {
+					await pearls.addComment(
+						pearlId,
+						`Landed parallel slot onto Goal branch (${landRes.mergedCommit || "ff"}${landRes.rebased ? ", rebased" : ""}).`,
+					);
+				}
 				await pearls.addComment(pearlId, `Approved: ${note}`);
 
 				// O4: Optionally auto-draft a Brain lesson candidate when enabled in autonomy config

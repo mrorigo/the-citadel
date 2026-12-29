@@ -19,6 +19,7 @@ interface OnboardingInitOptions {
 
 const CITADEL_GITIGNORE_ENTRIES = [
 	".citadel/*.sqlite*",
+	".citadel/**/*.sqlite*",
 	".citadel/worktrees/",
 	".citadel/tool-results/",
 	".citadel/sessions/",
@@ -39,7 +40,7 @@ async function ensureCitadelGitignore(projectPath: string): Promise<void> {
 	await writeFile(gitignorePath, `${existing}${prefix}${missing.join("\n")}\n`, "utf-8");
 }
 
-function ensureGitRepoWithCommit(projectPath: string): void {
+function ensureGitRepo(projectPath: string): void {
 	if (!existsSync(join(projectPath, ".git"))) {
 		const initRes = spawnSync("git", ["init", "-b", "main"], {
 			cwd: projectPath,
@@ -49,12 +50,17 @@ function ensureGitRepoWithCommit(projectPath: string): void {
 			spawnSync("git", ["init"], { cwd: projectPath, encoding: "utf-8" });
 		}
 	}
+}
+
+function ensureInitialCommit(projectPath: string): void {
+	ensureGitRepo(projectPath);
 
 	const headCheck = spawnSync("git", ["rev-parse", "--verify", "--quiet", "HEAD"], {
 		cwd: projectPath,
 	});
 	if (headCheck.status !== 0) {
-		// Stage existing starter files (e.g. SPEC.md, .gitignore) so worktrees inherit them
+		// Stage starter files and scaffolding (SPEC.md, .gitignore, AGENTS.md, .citadel/config.json, .pearls/)
+		// so worktrees branched from HEAD inherit them cleanly.
 		spawnSync("git", ["add", "-A"], { cwd: projectPath, encoding: "utf-8" });
 		const commitRes = spawnSync(
 			"git",
@@ -274,7 +280,7 @@ export async function handleProjectRoutes(
 			}
 		} else {
 			await ensureCitadelGitignore(project.path);
-			ensureGitRepoWithCommit(project.path);
+			ensureGitRepo(project.path);
 			await mkdir(join(project.path, ".citadel", "formulas"), { recursive: true });
 			if (!existsSync(join(project.path, ".pearls"))) {
 				const res = spawnSync("prl", ["init"], {
@@ -303,6 +309,8 @@ export async function handleProjectRoutes(
 					"utf-8",
 				);
 			}
+
+			ensureInitialCommit(project.path);
 		}
 
 		resetConfig();

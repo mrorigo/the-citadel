@@ -18,18 +18,25 @@ const BUNDLED_INSTRUCTIONS_DIR = resolve(MODULE_DIR, "../../.citadel/instruction
 export function resolveInstructionFile(
 	filename: string,
 	workspacePath?: string,
+	projectRoot?: string,
 ): string | null {
-	const root = workspacePath || process.cwd();
 	const userGlobalDir =
 		process.env.CITADEL_INSTRUCTIONS_DIR || join(homedir(), ".citadel", "instructions");
 	const defaultDir =
 		process.env.CITADEL_DEFAULT_INSTRUCTIONS_DIR || BUNDLED_INSTRUCTIONS_DIR;
 
-	const candidates = [
-		resolve(root, ".citadel/instructions", filename),
+	const candidates: string[] = [];
+	if (projectRoot) {
+		candidates.push(resolve(projectRoot, ".citadel/instructions", filename));
+	}
+	const root = workspacePath || process.cwd();
+	if (root !== projectRoot) {
+		candidates.push(resolve(root, ".citadel/instructions", filename));
+	}
+	candidates.push(
 		resolve(userGlobalDir, filename),
 		resolve(defaultDir, filename),
-	];
+	);
 
 	for (const candidate of candidates) {
 		if (existsSync(candidate)) {
@@ -53,6 +60,7 @@ export interface InstructionContext {
 	pearlId?: string;
 	labels?: string[];
 	workspacePath?: string;
+	projectRoot?: string;
 	context?: Record<string, unknown>;
 }
 
@@ -71,9 +79,8 @@ export class CustomProtocolProvider implements InstructionProvider {
 	priority = 5;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
-		const root = ctx.workspacePath || process.cwd();
-		const path = resolve(root, ".citadel/instructions/protocol.md");
-		if (existsSync(path)) {
+		const path = resolveInstructionFile("protocol.md", ctx.workspacePath, ctx.projectRoot);
+		if (path) {
 			try {
 				const content = await readFile(path, "utf-8");
 				return `# ⚠️ PROTOCOL (Highest Priority)\n${content}`;
@@ -194,7 +201,7 @@ export class RoleProvider implements InstructionProvider {
 	priority = 20;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
-		const path = resolveInstructionFile(`role-${ctx.role}.md`, ctx.workspacePath);
+		const path = resolveInstructionFile(`role-${ctx.role}.md`, ctx.workspacePath, ctx.projectRoot);
 		if (path) {
 			try {
 				return await readFile(path, "utf-8");
@@ -214,9 +221,11 @@ export class BrainProvider implements InstructionProvider {
 	priority = 25;
 
 	async getInstructions(ctx: InstructionContext): Promise<string | null> {
-		const root = ctx.workspacePath || process.cwd();
-		const brainDir = resolve(root, ".citadel/brain");
-		if (!existsSync(brainDir)) return null;
+		const roots = [ctx.projectRoot, ctx.workspacePath, process.cwd()].filter(
+			(r): r is string => Boolean(r),
+		);
+		const root = roots.find((r) => existsSync(resolve(r, ".citadel/brain")));
+		if (!root) return null;
 
 		const brain = new BrainIndex(root);
 		try {
@@ -309,7 +318,7 @@ export class TagProvider implements InstructionProvider {
 			];
 
 			for (const entry of entries) {
-				const resolvedPath = resolveInstructionFile(entry.filename, ctx.workspacePath);
+				const resolvedPath = resolveInstructionFile(entry.filename, ctx.workspacePath, ctx.projectRoot);
 				if (resolvedPath) {
 					try {
 						const content = await readFile(resolvedPath, "utf-8");

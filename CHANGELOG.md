@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.2] - 2026-12-29
+
+### Added
+- **Parallel Warm Worktree Slots & Disjoint-File Scheduler**: Added `WorktreeSlotPool` (`worktree.parallelSlots`, default `3`), `canRunInParallelWith()` disjoint `affected_files` / root-manifest scheduling in `Conductor`, and serialized rebase + fast-forward landing on `approve_work` (preserving gitignored build caches like Rust `target/` and `node_modules/` across waves).
+- **Authoritative Human Decisions & Follow-Ups in Prompts**: Added `formatHumanDecisionsSection()` and `formatHumanFollowUpsSection()` in `Conductor`, injecting recorded human decisions and follow-up waivers into both Worker and Gatekeeper prompts (and storing `question` / `option_label` on new decision resolutions).
+
+### Fixed
+- **Gatekeeper Project Brain & Worktree Resolution**: Wired `instructionService.buildPrompt()` into the ACP Gatekeeper `runtime.execute()` call and updated `BrainProvider` and `resolveInstructionFile()` to resolve `.citadel/brain/` and `.citadel/instructions/` from `projectRoot` before `workspacePath`.
+- **Brain Signal-to-Noise**: Made Gatekeeper auto-drafted lesson candidates opt-in (`autonomy.autoDraftGatekeeperLessons`, default `false`), skipped ADR creation on operational escalations (`retry`, `approve`, `stuck_sweeper`, `worker_failed`, `Integration of branch`), sorted Brain Decisions newest-first, and avoided same-day decision filename overwrites.
+- **`fail_work` Escalation & `land_worktree` Lifecycle**: Updated `fail_work` to escalate cleanly to `needs_human` with a `worker_failed` Decision Card and pause the active ACP turn; fixed `land_worktree` to honor prior `approve_land` / `keep_branch` decisions, pause on escalation, and transition `in_progress -> verify -> done` on local landing.
+- **Greenfield Init Commit Ordering**: Split `ensureGitRepo()` from `ensureInitialCommit()` in `POST /api/projects/:id/init` so fresh repos include `.gitignore`, `AGENTS.md`, `.citadel/config.json`, `.pearls/`, and `SPEC.md` in the initial commit while ignoring `.citadel/**/*.sqlite*`.
+
 ## [0.22.1] - 2026-12-28
 
 ### Added

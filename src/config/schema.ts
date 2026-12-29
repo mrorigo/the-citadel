@@ -77,6 +77,7 @@ export const ConfigSchema = z.object({
 			enabled: z.boolean().default(false),
 			basePort: z.number().default(4200),
 			setupCommand: z.string().optional(),
+			parallelSlots: z.number().int().min(1).max(6).default(3).optional(),
 		})
 		.optional(),
 

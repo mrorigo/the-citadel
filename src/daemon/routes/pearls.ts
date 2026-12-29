@@ -223,21 +223,31 @@ async function handlePearlActionRoutes(
 			recordAdr?: boolean;
 		};
 		const current = await ctx.pearls.get(id);
+		const existingContext = current.context || {};
+		const pendingMeta = existingContext.pending_decision as
+			| {
+					source?: string;
+					question?: string;
+					context_refs?: string[];
+					options?: Array<{ id?: string; label?: string }>;
+			  }
+			| undefined;
+		const matchedOption = body.optionId
+			? pendingMeta?.options?.find((o) => o.id === body.optionId)
+			: undefined;
 		const resolution = {
 			option_id: body.optionId,
+			option_label: matchedOption?.label,
 			free_text: body.freeText,
+			question: pendingMeta?.question,
 			resolved_by: body.resolvedBy || "human",
 			resolved_at: new Date().toISOString(),
 			record_adr: body.recordAdr === true,
 		};
-		const existingContext = current.context || {};
 		const history = Array.isArray(existingContext.decisions)
 			? [...(existingContext.decisions as unknown[]), resolution]
 			: [resolution];
 
-		const pendingMeta = existingContext.pending_decision as
-			| { source?: string; question?: string; context_refs?: string[] }
-			| undefined;
 		const isStuckDecision = pendingMeta?.source === "stuck_sweeper";
 
 		if (isStuckDecision && body.optionId === "reset") {
@@ -248,21 +258,33 @@ async function handlePearlActionRoutes(
 		}
 
 		const isRejectionEscalation = Number(existingContext.rejection_count || 0) > 0;
+		const isWorkerFailed = pendingMeta?.source === "worker_failed";
+		const isCloseFailed = isWorkerFailed && body.optionId === "close_failed";
 		const nextStatus =
 			isStuckDecision && body.optionId === "abort"
 				? "needs_human"
-				: isRejectionEscalation && body.optionId === "approve"
+				: (isRejectionEscalation || isWorkerFailed) && body.optionId === "approve"
 					? "done"
-					: "open";
+					: isCloseFailed
+						? "done"
+						: "open";
 		const removeLabels =
 			nextStatus === "needs_human"
 				? ["hitl", "hitl:decision", "escalation"]
 				: ["hitl", "hitl:decision", "escalation", "needs_human", "verify", "evaluator-incomplete"];
+		const addLabels = isCloseFailed
+			? Array.from(new Set([...(current.labels || []), "failed"]))
+			: undefined;
 
 		const updated = await ctx.pearls.update(id, {
 			status: nextStatus,
+			...(addLabels ? { labels: addLabels } : {}),
 			...(nextStatus === "done"
-				? { acceptance_test: `Approved by ${resolution.resolved_by} via Decision Card` }
+				? {
+						acceptance_test: isCloseFailed
+							? `Closed as failed by ${resolution.resolved_by} via Decision Card`
+							: `Approved by ${resolution.resolved_by} via Decision Card`,
+					}
 				: {}),
 			context: {
 				...existingContext,
@@ -287,8 +309,10 @@ async function handlePearlActionRoutes(
 
 		const isOperationalEscalation =
 			isStuckDecision ||
+			isWorkerFailed ||
 			pendingMeta?.source === "gatekeeper_rejection" ||
-			Boolean(pendingMeta?.question?.startsWith("Gatekeeper rejected this"));
+			Boolean(pendingMeta?.question?.startsWith("Gatekeeper rejected this")) ||
+			Boolean(pendingMeta?.question?.startsWith("Integration of branch "));
 		const shouldRecordAdr =
 			body.recordAdr === true && (!isOperationalEscalation || Boolean(body.freeText?.trim()));
 

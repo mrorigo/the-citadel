@@ -16,14 +16,21 @@ import {
 	rebaseWorktreeOntoBase,
 	type WorktreeIntegrationStatus,
 } from "./worktree-integration";
+import {
+	type LandSlotResult,
+	type SlotLease,
+	WorktreeSlotPool,
+} from "./worktree-slots";
 
 export type {
 	LandLocalOptions,
 	LandLocalResult,
+	LandSlotResult,
 	OpenPrOptions,
 	OpenPrResult,
 	RebaseWorktreeOptions,
 	RebaseWorktreeResult,
+	SlotLease,
 	WorktreeIntegrationStatus,
 };
 
@@ -47,6 +54,7 @@ export interface WorktreeManagerOptions {
 	worktreesRoot?: string;
 	dbPath?: string;
 	basePort?: number;
+	setupCommand?: string;
 }
 
 export class WorktreeManager {
@@ -54,6 +62,7 @@ export class WorktreeManager {
 	private worktreesRoot: string;
 	private db: Database;
 	private basePort: number;
+	private slotPool: WorktreeSlotPool;
 
 	constructor(options: WorktreeManagerOptions = {}) {
 		this.repoRoot = resolve(options.repoRoot || process.cwd());
@@ -64,6 +73,11 @@ export class WorktreeManager {
 		mkdirSync(dirname(dbPath), { recursive: true });
 		this.db = new Database(dbPath);
 		this.basePort = options.basePort ?? 4200;
+		this.slotPool = new WorktreeSlotPool(
+			this.repoRoot,
+			this.worktreesRoot,
+			options.setupCommand,
+		);
 		this.init();
 	}
 
@@ -329,6 +343,32 @@ export class WorktreeManager {
 
 	public openPullRequest(moleculeId: string, options: OpenPrOptions): OpenPrResult {
 		return openWorktreePullRequest(this, this.repoRoot, moleculeId, options);
+	}
+
+	public acquireTaskSlot(
+		goalMoleculeId: string,
+		pearlId: string,
+		maxSlots = 3,
+	): SlotLease | null {
+		const goalRecord = this.get(goalMoleculeId);
+		if (!goalRecord || goalRecord.status !== "active") return null;
+		return this.slotPool.acquire(goalRecord, pearlId, maxSlots);
+	}
+
+	public getTaskSlot(pearlId: string): SlotLease | null {
+		return this.slotPool.getLease(pearlId);
+	}
+
+	public getActiveTaskSlots(goalMoleculeId: string): SlotLease[] {
+		return this.slotPool.getActiveLeasesForGoal(goalMoleculeId);
+	}
+
+	public async landTaskSlot(pearlId: string): Promise<LandSlotResult> {
+		return this.slotPool.land(pearlId);
+	}
+
+	public releaseTaskSlot(pearlId: string, options?: { deleteBranch?: boolean }): boolean {
+		return this.slotPool.release(pearlId, options);
 	}
 
 	public close(): void {
