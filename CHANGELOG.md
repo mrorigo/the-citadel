@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.22.3] - 2026-12-29
+
+### Added
+- **Mechanical Proof Runner & Tree-SHA Cache**: Added `ProofCache` (`.citadel/proof-cache.sqlite`) and `getCleanTreeSha()` to execute required command proofs mechanically on `submit_work`, cache passing results by `(HEAD^{tree}, command)` on clean worktrees (60-minute TTL, `cacheable: false` opt-out), reject broken submissions back to the Worker before waking the Gatekeeper, and surface Citadel-verified proofs to the Gatekeeper so it skips redundant re-runs.
+
 ## [0.22.2] - 2026-12-29
 
 ### Added

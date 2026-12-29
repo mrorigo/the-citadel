@@ -16,6 +16,7 @@ import { InstructionService } from "../core/instruction";
 import { type PearlsClient, getPearls, type Pearl } from "../core/pearls";
 import { Hook } from "../core/hooks";
 import { logger } from "../core/logger";
+import { getCleanTreeSha } from "../core/proof-cache";
 import { WorkerPool } from "../core/pool";
 import {
 	type ActiveRunEvidence,
@@ -803,9 +804,6 @@ export class Conductor extends EventEmitter {
 									const deltaSection = runDelta
 										? `\n\n## Mechanical Run Delta (Git — Latest Attempt Only)\nNOTE: This delta shows ONLY the latest worker attempt. If this is a retry, earlier commits on the worktree branch may already implement other parts of the ticket — inspect the actual worktree files and \`git log\` before judging completeness.\n${runDelta}`
 										: "";
-									const verifyActionLine = isReadOnlyWorker
-										? "Verify the submitted plan/output against the specification (do NOT expect code commits or built artifacts)."
-										: "Verify the work in this workspace (run tests/typecheck if applicable).";
 									const reqProofs = Array.isArray(pearl.context?.required_proofs)
 										? (
 												pearl.context.required_proofs as Array<{
@@ -816,16 +814,56 @@ export class Conductor extends EventEmitter {
 												}>
 											).filter((rp) => rp.required !== false && rp.label)
 										: [];
+									const recordedProofs = Array.isArray(pearl.context?.proofs)
+										? (pearl.context.proofs as Array<{
+												label?: string;
+												status?: string;
+												command?: string;
+												recorded_by?: string;
+												tree_sha?: string | null;
+												cached?: boolean;
+											}>)
+										: [];
+									const currentTreeSha = isReadOnlyWorker ? null : getCleanTreeSha(workspacePath);
+									const isMechanicallyVerified = (rp: { label: string; command?: string }) => {
+										const reqLabel = rp.label.trim().toLowerCase();
+										const reqCmd = rp.command?.trim();
+										return recordedProofs.some((p) => {
+											if (p.recorded_by !== "citadel-mechanical" || p.status !== "pass") return false;
+											if (currentTreeSha && p.tree_sha && p.tree_sha !== currentTreeSha) return false;
+											if (p.label?.trim().toLowerCase() === reqLabel) return true;
+											if (reqCmd && typeof p.command === "string" && p.command.trim().includes(reqCmd)) {
+												return true;
+											}
+											return false;
+										});
+									};
+									const verifiedProofs = reqProofs.filter(isMechanicallyVerified);
+									const remainingProofs = reqProofs.filter((rp) => !isMechanicallyVerified(rp));
+									const verifiedProofsSection =
+										verifiedProofs.length > 0
+											? `\n\n## Mechanically Verified Proofs (Already Passed by Citadel — Do NOT Re-Run)\nCitadel already executed and verified these commands on the current clean Git tree${currentTreeSha ? ` (\`${currentTreeSha.slice(0, 8)}\`)` : ""}. They are already recorded for \`approve_work\`. **Do NOT waste time re-running them** — focus your review on spec compliance, edge cases, and code quality:\n${verifiedProofs
+													.map(
+														(rp) =>
+															`- [PASS] \`${rp.label}\`${rp.command ? ` (\`${rp.command}\`)` : ""}`,
+													)
+													.join("\n")}`
+											: "";
 									const requiredProofsSection =
-										reqProofs.length > 0
-											? `\n\n## Required Proofs (Must Record Before approve_work)\nBefore calling \`approve_work\`, verify and record each required proof with \`record_proof\` using its **exact** \`label\`:\n${reqProofs
+										remainingProofs.length > 0
+											? `\n\n## Remaining Required Proofs (Must Record Before approve_work)\nBefore calling \`approve_work\`, verify and record each remaining required proof with \`record_proof\` using its **exact** \`label\`:\n${remainingProofs
 													.map(
 														(rp) =>
 															`- label: \`${rp.label}\` (kind: \`${rp.kind || "command"}\`${rp.command ? `, command: \`${rp.command}\`` : ""})`,
 													)
 													.join("\n")}`
 											: "";
-									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
+									const verifyActionLine = isReadOnlyWorker
+										? "Verify the submitted plan/output against the specification (do NOT expect code commits or built artifacts)."
+										: verifiedProofs.length > 0 && remainingProofs.length === 0
+											? "All required command proofs were already mechanically verified by Citadel on this exact Git tree. Inspect the diff/code against the specification and edge cases (no need to re-run already-verified commands)."
+											: "Verify the work in this workspace (run tests/typecheck if applicable).";
+									const acpVerifyPrompt = `${verifyPrompt}${readOnlyNote}${deltaSection}${verifiedProofsSection}${requiredProofsSection}\n\n## Gatekeeper Verification Instructions (ACP)\n${verifyActionLine}\nThen call Citadel's \`approve_work\` (or \`approve_ticket\`) MCP tool with \`pearlId: "${ticket.pearl_id}"\` and \`note\` if it passes, OR \`reject_work\` with \`pearlId: "${ticket.pearl_id}"\` and \`feedback\` if anything is missing or broken.`;
 
 									const gkSystemInstructions = await this.instructionService.buildPrompt(
 										{

@@ -3,6 +3,7 @@ import { evaluateAutonomyPolicy } from "../core/autonomy";
 import { BrainIndex } from "../core/brain";
 import { getFormulaRegistry } from "../core/formula";
 import { logger } from "../core/logger";
+import { ProofCache, type RequiredProofSpec } from "../core/proof-cache";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
 import { validateSubmissionEvidence } from "../core/submission-evidence";
 import type { Conductor } from "../services/conductor";
@@ -933,6 +934,84 @@ export class CitadelMcpHandler {
 					}
 				}
 
+				// O1: Mechanically run required command proofs on submit_work with a clean-worktree tree-SHA cache.
+				// Failures return immediately to the Worker without burning a Gatekeeper session; passes are
+				// recorded as `citadel-mechanical` so the Gatekeeper can skip re-running identical commands.
+				const reqProofs = Array.isArray(current.context?.required_proofs)
+					? (current.context.required_proofs as RequiredProofSpec[])
+					: [];
+				const hasCommandProofs = reqProofs.some(
+					(rp) =>
+						rp.required !== false &&
+						(rp.kind === "command" || !rp.kind) &&
+						typeof rp.command === "string" &&
+						rp.command.trim().length > 0,
+				);
+				let mergedProofs: Array<Record<string, unknown>> | undefined;
+				const mechanicalComments: string[] = [];
+
+				if (!args.noChangesRequired && hasCommandProofs && brainRootDir) {
+					const runEv =
+						typeof conductor.getRunEvidence === "function"
+							? conductor.getRunEvidence(pearlId)
+							: undefined;
+					const wtMoleculeId =
+						(typeof current.context?.worktree_molecule_id === "string" &&
+							current.context.worktree_molecule_id) ||
+						current.parent ||
+						pearlId;
+					const proofWorkspace =
+						runEv?.workspacePath ||
+						worktrees?.getTaskSlot(pearlId)?.path ||
+						worktrees?.get(wtMoleculeId)?.path ||
+						brainRootDir;
+
+					const proofCache = new ProofCache(brainRootDir);
+					try {
+						const proofRun = proofCache.runRequiredCommandProofs(proofWorkspace, reqProofs);
+						const existingProofs = Array.isArray(current.context?.proofs)
+							? [...(current.context.proofs as Array<Record<string, unknown>>)]
+							: [];
+						for (const r of proofRun.results) {
+							existingProofs.push({
+								kind: "command",
+								label: r.label,
+								status: r.ok ? "pass" : "fail",
+								command: r.command,
+								output: r.output,
+								recorded_by: "citadel-mechanical",
+								recorded_at: new Date().toISOString(),
+								tree_sha: r.treeSha,
+								cached: r.cached,
+								duration_ms: r.durationMs,
+							});
+							mechanicalComments.push(
+								`Mechanical proof [${r.ok ? "PASS" : "FAIL"}${r.cached ? " · cached" : ""}] (${r.durationMs}ms): ${r.label}`,
+							);
+						}
+						mergedProofs = existingProofs;
+
+						if (!proofRun.allPassed) {
+							const failed = proofRun.results.find((r) => !r.ok)!;
+							const updatedFail = await pearls.update(pearlId, {
+								context: {
+									...(current.context || {}),
+									proofs: existingProofs,
+								},
+							});
+							for (const cmt of mechanicalComments) {
+								await pearls.addComment(pearlId, cmt);
+							}
+							conductor.emitEvent("pearl:updated", { pearlId, pearl: updatedFail });
+							throw new Error(
+								`Mechanical proof failed before verification ("${failed.label}": \`${failed.command}\`, exit ${failed.exitCode}). Fix the failure, commit your changes, and call submit_work again.\n\n${failed.output}`,
+							);
+						}
+					} finally {
+						proofCache.close();
+					}
+				}
+
 				if (current.status === "open") {
 					await pearls.update(pearlId, { status: "in_progress" });
 				}
@@ -943,18 +1022,22 @@ export class CitadelMcpHandler {
 						? ((output as Record<string, unknown>).pr_url as string).trim()
 						: undefined;
 				const nextStatus = prUrl ? "review" : "verify";
+				const nextContext =
+					prUrl || mergedProofs
+						? {
+								...(current.context || {}),
+								...(prUrl ? { pr_url: prUrl } : {}),
+								...(mergedProofs ? { proofs: mergedProofs } : {}),
+							}
+						: undefined;
 				const updated = await pearls.update(pearlId, {
 					status: nextStatus,
 					output,
-					...(prUrl
-						? {
-								context: {
-									...(current.context || {}),
-									pr_url: prUrl,
-								},
-							}
-						: {}),
+					...(nextContext ? { context: nextContext } : {}),
 				});
+				for (const cmt of mechanicalComments) {
+					await pearls.addComment(pearlId, cmt);
+				}
 				await pearls.addComment(
 					pearlId,
 					prUrl ? `Work submitted with PR ${prUrl}: ${summary}` : `Work submitted: ${summary}`,
