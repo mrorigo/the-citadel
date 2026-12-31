@@ -208,7 +208,24 @@ async function handlePearlReadWriteRoutes(
 					},
 				}
 			: undefined;
-		return ctx.json({ pearl, comments, latestTicket, activeTicket, session, telemetry, effectivePolicy, cost });
+		const runs = store ? store.getRunUsageForPearl(id) : [];
+		const ticketHistory = ctx.conductor
+			.getQueueInstance()
+			.getAllTickets()
+			.filter((t) => t.pearl_id === id)
+			.sort((a, b) => a.created_at - b.created_at);
+		return ctx.json({
+			pearl,
+			comments,
+			latestTicket,
+			activeTicket,
+			session,
+			telemetry,
+			effectivePolicy,
+			cost,
+			runs,
+			ticketHistory,
+		});
 	}
 
 	return null;

@@ -1406,6 +1406,7 @@ export class CitadelMcpHandler {
 							triage_pending: true,
 							triage_count: triageDecision.attempt,
 							triage_role: triageDecision.role,
+							triage_previous_assignee: existing.assignee || "worker",
 							triage_trigger: "worker_failed",
 							triage_reason: reason,
 							last_failure_reason: reason,
@@ -1550,8 +1551,14 @@ export class CitadelMcpHandler {
 						nextRejectionFloor,
 					);
 
+					const restoredAssignee =
+						typeof existingCtx.triage_previous_assignee === "string" &&
+						existingCtx.triage_previous_assignee.trim()
+							? existingCtx.triage_previous_assignee.trim()
+							: "worker";
 					const updated = await pearls.update(pearlId, {
 						status: "open",
+						assignee: restoredAssignee,
 						labels: Array.from(new Set([...baseLabels, "triage:guided"])),
 						// @ts-expect-error remove_labels is supported by PearlsClient.update
 						remove_labels: ["triage:active"],
@@ -1625,8 +1632,14 @@ export class CitadelMcpHandler {
 					options,
 				};
 
+				const restoredAssignee =
+					typeof existingCtx.triage_previous_assignee === "string" &&
+					existingCtx.triage_previous_assignee.trim()
+						? existingCtx.triage_previous_assignee.trim()
+						: "worker";
 				const updated = await pearls.update(pearlId, {
 					status: "needs_human",
+					assignee: restoredAssignee,
 					labels: Array.from(
 						new Set([...baseLabels, "triage:escalated", "hitl", "hitl:decision", "escalation"]),
 					),
@@ -1915,6 +1928,7 @@ export class CitadelMcpHandler {
 								triage_pending: true,
 								triage_count: triageDecision.attempt,
 								triage_role: triageDecision.role,
+								triage_previous_assignee: current.assignee || "worker",
 								triage_trigger: "max_rejections",
 								triage_reason: feedback,
 							},

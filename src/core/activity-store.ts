@@ -29,6 +29,21 @@ export interface RunUsageInput {
 	updatedAt?: number;
 }
 
+export interface RunUsageRecord {
+	ticketId: string;
+	pearlId: string;
+	role: string | null;
+	runtime: string | null;
+	model: string | null;
+	inputTokens: number;
+	outputTokens: number;
+	usedTokens: number;
+	contextSize: number;
+	costUsd: number;
+	costEstimated: boolean;
+	updatedAt: number;
+}
+
 export interface UsageSummary {
 	runs: number;
 	inputTokens: number;
@@ -409,6 +424,46 @@ export class ActivityStore {
 			costEstimated,
 			...(includeBreakdowns ? { byModel, byRole } : {}),
 		};
+	}
+
+	getRunUsageForPearl(pearlId: string): RunUsageRecord[] {
+		type Row = {
+			ticket_id: string;
+			pearl_id: string;
+			role: string | null;
+			runtime: string | null;
+			model: string | null;
+			input_tokens: number;
+			output_tokens: number;
+			used_tokens: number;
+			context_size: number;
+			cost_usd: number;
+			cost_estimated: number;
+			updated_at: number;
+		};
+		const rows = this.db
+			.query(
+				`SELECT ticket_id, pearl_id, role, runtime, model, input_tokens, output_tokens,
+				        used_tokens, context_size, cost_usd, cost_estimated, updated_at
+				 FROM run_usage
+				 WHERE pearl_id = $pearl_id
+				 ORDER BY updated_at ASC`,
+			)
+			.all({ $pearl_id: pearlId }) as Row[];
+		return rows.map((r) => ({
+			ticketId: r.ticket_id,
+			pearlId: r.pearl_id,
+			role: r.role,
+			runtime: r.runtime,
+			model: r.model,
+			inputTokens: Number(r.input_tokens || 0),
+			outputTokens: Number(r.output_tokens || 0),
+			usedTokens: Number(r.used_tokens || 0),
+			contextSize: Number(r.context_size || 0),
+			costUsd: Number((r.cost_usd || 0).toFixed(6)),
+			costEstimated: Boolean(r.cost_estimated),
+			updatedAt: Number(r.updated_at || 0),
+		}));
 	}
 
 	getUsageRollup(filter?: { pearlId?: string; moleculeId?: string }): UsageSummary {

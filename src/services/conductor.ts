@@ -280,10 +280,11 @@ export class Conductor extends EventEmitter {
 								return;
 							}
 
-							// Ensure the pearl is in progress and assigned to this role
+							// Ensure the pearl is in progress and assigned to this role (never overwrite worker assignee during read-only triage)
+							const isClaimingTriage = pearl.context?.triage_pending === true;
 							const updatedPearl = await this.pearls.update(ticket.pearl_id, {
 								status: "in_progress",
-								assignee: role,
+								...(isClaimingTriage ? {} : { assignee: role }),
 							});
 							this.emitEvent("ticket:started", { ticketId: ticket.id, pearlId: ticket.pearl_id, role });
 							this.emitEvent("pearl:updated", { pearlId: ticket.pearl_id, pearl: updatedPearl });
@@ -1488,8 +1489,13 @@ export class Conductor extends EventEmitter {
 				},
 			],
 		};
+		const restoredAssignee =
+			typeof ctx.triage_previous_assignee === "string" && ctx.triage_previous_assignee.trim()
+				? ctx.triage_previous_assignee.trim()
+				: "worker";
 		const updated = await this.pearls.update(pearl.id, {
 			status: "needs_human",
+			assignee: restoredAssignee,
 			labels: Array.from(new Set([...baseLabels, "triage:escalated", "hitl", "hitl:decision", "escalation"])),
 			// @ts-expect-error remove_labels is supported by PearlsClient.update
 			remove_labels: ["triage:active"],
