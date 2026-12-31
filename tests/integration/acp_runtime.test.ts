@@ -180,7 +180,7 @@ describe("ACPRuntime (in-process ACP AgentApp)", () => {
 		const bridged = toAcpMcpServers(
 			[
 				{
-					name: "sisyphus",
+					name: "citadel",
 					url: "http://127.0.0.1:4141/mcp",
 					headers: { Authorization: "Bearer secret-tok" },
 				},
@@ -189,7 +189,7 @@ describe("ACPRuntime (in-process ACP AgentApp)", () => {
 		);
 		expect(bridged.length).toBe(1);
 		const srv = bridged[0] as { name: string; command: string; args: string[]; env: Array<{ name: string; value: string }> };
-		expect(srv.name).toBe("sisyphus");
+		expect(srv.name).toBe("citadel");
 		expect(srv.command).toBe("bun");
 		expect(srv.args).toContain("mcp-stdio");
 		expect(srv.args).toContain("http://127.0.0.1:4141/mcp");

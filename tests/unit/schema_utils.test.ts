@@ -51,8 +51,8 @@ describe('jsonSchemaToZod - Record/Object Handling', () => {
         expect(result2.success).toBe(true); // Zod is permissive by default
     });
 
-    it('should handle the sisyphus formula output schema pattern', () => {
-        // This is the pattern from sisyphus_formula.toml
+    it('should handle the workflow formula output schema pattern', () => {
+        // This is the pattern from a workflow formula TOML
         const schema = {
             type: 'object',
             required: ['analysis', 'steps', 'affected_files'],

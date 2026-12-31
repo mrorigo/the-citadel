@@ -155,7 +155,7 @@ describe("O6: Cron Matcher, Webhook Signatures & TriggerManager", () => {
 					enabled: true,
 					source: "github",
 					event: "issues",
-					label: "sisyphus",
+					label: "citadel",
 					formula: "bugfix",
 					autonomyPreset: "lights-out-safe",
 					varsTemplate: {
@@ -181,7 +181,7 @@ describe("O6: Cron Matcher, Webhook Signatures & TriggerManager", () => {
 				number: 42,
 				title: "Crash on empty token",
 				body: "Throws TypeError",
-				labels: [{ name: "sisyphus" }],
+				labels: [{ name: "citadel" }],
 			},
 		};
 		const rawBody = JSON.stringify(payload);

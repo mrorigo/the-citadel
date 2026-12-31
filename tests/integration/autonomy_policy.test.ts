@@ -53,12 +53,12 @@ describe("Autonomy Policy & DockerSandboxRuntime", () => {
 
 	test("builds isolated docker sandbox args and auto-selects DockerSandboxRuntime in lightsOut mode", () => {
 		const args = buildDockerSandboxArgs("/tmp/wt-auth", {
-			image: "sisyphus-prime:test",
+			image: "citadel-sandbox:test",
 			preset: "gemini",
 			network: "none",
 		});
 		expect(args).toContain("/tmp/wt-auth:/workspace");
-		expect(args).toContain("sisyphus-prime:test");
+		expect(args).toContain("citadel-sandbox:test");
 		expect(args).toContain("gemini");
 		expect(args).toContain("--acp");
 		expect(args).toContain("none");

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Gatekeeper-Before-Launch Guard**: `POST /api/goals/from-plan`, `POST /api/goals/expand-phase`, and `POST /api/goals/dismiss-remediation` now return `409 Conflict` while the source plan/audit pearl is not `done`.
-- **Audit Tab Deduplication**: Removed `record_proof` from Worker ACP prompt hints and collapsed Citadel's per-proof mechanical comments in `submit_work` into a single summary audit line.
+- **Proof Comment Deduplication**: Removed `record_proof` from Worker ACP prompt hints and collapsed Citadel's per-proof mechanical comments in `submit_work` into a single summary Pearl comment.
 - **Phase Audit Convergence & Brain Pinning**: `BrainProvider` now always pins `concepts/invariants` and `concepts/architecture` ahead of FTS5 results; `verify_phase` prompts reference `# PROJECT BRAIN` instead of a worktree path, include a Round 2+ convergence rule, use stack-agnostic wiring wording, and instruct Gatekeepers to call `approve_work` on valid `verdict: "remediate"` reports.
 - **Proof Normalization, Diff Filtering & ACP Tool Inputs**: Added `normalizeTicketProofs()` supporting object maps, arrays, and Goal command fallbacks; fixed `GET /api/pearls/:id/diff` to check active parallel slots and exclude `.pearls/`; extended ACP `tool_call` input capture to `code`/`script`/`input`/`source`/`patch`/`query`/`path` and JSON fallback.
 

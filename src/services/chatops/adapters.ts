@@ -86,7 +86,7 @@ export class TelegramAdapter implements ChatOpsAdapter {
 			"",
 			payload.question,
 		];
-		if (payload.deepLink) lines.push("", `[Open in Sisyphus](${payload.deepLink})`);
+		if (payload.deepLink) lines.push("", `[Open in Citadel](${payload.deepLink})`);
 
 		const inline_keyboard = payload.options.map((opt) => [
 			{
@@ -107,7 +107,7 @@ export class TelegramAdapter implements ChatOpsAdapter {
 		const icon = payload.event === "completed" ? "✅" : payload.event === "failed" ? "❌" : "🧪";
 		const lines = [`${icon} *${payload.title}* (\`${payload.pearlId}\`)`];
 		if (payload.summary) lines.push(payload.summary);
-		if (payload.deepLink) lines.push(`[Open in Sisyphus](${payload.deepLink})`);
+		if (payload.deepLink) lines.push(`[Open in Citadel](${payload.deepLink})`);
 		await this.callApi("sendMessage", {
 			chat_id: this.chatId,
 			text: lines.join("\n"),
@@ -217,7 +217,7 @@ export function buildSlackDecisionBlocks(payload: DecisionNotification): unknown
 			text: {
 				type: "mrkdwn",
 				text: `*Needs You:* ${payload.title} (\`${payload.pearlId}\`)\n${payload.question}${
-					payload.deepLink ? `\n<${payload.deepLink}|Open in Sisyphus>` : ""
+					payload.deepLink ? `\n<${payload.deepLink}|Open in Citadel>` : ""
 				}`,
 			},
 		},

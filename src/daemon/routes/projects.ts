@@ -33,9 +33,9 @@ async function ensureCitadelGitignore(projectPath: string): Promise<void> {
 	const missing = CITADEL_GITIGNORE_ENTRIES.filter((entry) => !existingLines.has(entry));
 	if (missing.length === 0) return;
 
-	const header = existing.includes("# Sisyphus Prime / The Citadel")
+	const header = existing.includes("# The Citadel")
 		? ""
-		: `${existing.trim().length > 0 ? "\n\n" : ""}# Sisyphus Prime / The Citadel\n`;
+		: `${existing.trim().length > 0 ? "\n\n" : ""}# The Citadel\n`;
 	const prefix = header || (existing.endsWith("\n") ? "" : "\n");
 	await writeFile(gitignorePath, `${existing}${prefix}${missing.join("\n")}\n`, "utf-8");
 }
@@ -75,9 +75,9 @@ function ensureInitialCommit(projectPath: string): void {
 				"git",
 				[
 					"-c",
-					"user.name=Sisyphus",
+					"user.name=Citadel",
 					"-c",
-					"user.email=sisyphus@local",
+					"user.email=citadel@local",
 					"commit",
 					"--allow-empty",
 					"-m",
