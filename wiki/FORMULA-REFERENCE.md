@@ -13,6 +13,11 @@ formula = "deploy_app"          # Unique identifier (used in CLI)
 description = "Deploys the app" # Human readable description
 isolation = "worktree"          # Optional: "worktree" (auto-provision Git worktree) or "none"
 
+# Optional: Formula-level triage default (overrides .citadel/config.json autonomy.triageRole / maxTriageAttempts)
+[triage]
+agent = "architect"             # Role to run read-only triage on worker blockers / max rejections
+max_attempts = 1                # 0 disables automatic triage; max 3
+
 # 1. Variables (Input Arguments)
 [vars.env]
 description = "Target environment (dev/prod)"
@@ -177,16 +182,41 @@ id = "decision"
 title = "Make Decision"
 needs = ["analyze"] # Must rely on the source step
 context = { score = "{{steps.analyze.output.score}}" }
+```
 
-### Agent Role Assignment (`agent`)
-Explicitly assign a step to a specific agent role by name. When the Pearl is created, the system applies this as the `assignee`. The engine will subsequently try to load a custom system prompt for this agent from `agents/<role>.md` in the project root.
+### Agent, Verifier, and Triage Assignment (`agent`, `verifier`, `triage`)
+Assign specific roles per step. Each role loads its layered prompt file from `.citadel/instructions/role-<role>.md` (falling back to `~/.citadel/instructions/` and built-in defaults) and is validated by `citadel formula validate`.
+
+- **`agent`** (optional, `string`): Worker role assigned to execute the step (sets `pearl.assignee`).
+- **`verifier`** (optional, `string`): Gatekeeper role assigned to verify the step during `verify` (default: `"gatekeeper"`).
+- **`triage`** (optional, `string | false`): Read-only triage role invoked when a worker calls `fail_work` or hits `autonomy.maxRejections`. Set to a custom role name (for example, `"security-architect"`) to override the formula `[triage]` or project `autonomy.triageRole` default, or set `triage = false` to skip triage and escalate directly to `needs_human`.
 
 ```toml
 [[steps]]
 id = "security_audit"
 title = "Run Security Audit"
-agent = "security_auditor" # Dynamically maps to agents/security_auditor.md
+agent = "worker"
+verifier = "security-gatekeeper"
+triage = "architect"   # or triage = false to escalate straight to human
 ```
+
+### Required Proofs (`proofs`)
+Attach mechanical acceptance checks to a step. Command proofs run automatically on `submit_work` (with Git tree-SHA caching in `.citadel/proof-cache.sqlite`) before Gatekeeper review.
+
+- **`kind`** (required): `"command" | "file" | "pr" | "manual"`
+- **`label`** (required): Short identifier (for example, `"test"`, `"lint"`, `"typecheck"`)
+- **`command`** (optional, for `kind = "command"`): Shell command executed in the step's worktree
+- **`path`** (optional, for `kind = "file"`): Expected file path
+- **`required`** (optional, default `true`): Whether failure blocks submission
+
+```toml
+[[steps]]
+id = "impl"
+title = "Implement Feature"
+proofs = [
+  { kind = "command", label = "test", command = "bun test" },
+  { kind = "command", label = "typecheck", command = "bunx tsc --noEmit" },
+]
 ```
 
 ## 5. Formula Prompts (`prompts`)

@@ -206,13 +206,19 @@ Both formulas and instruction files resolve in three layers (highest priority fi
 2. **User:** `~/.citadel/formulas/` and `~/.citadel/instructions/`
 3. **Built-in defaults:** `$CITADEL_DEFAULT_FORMULAS_DIR` and `$CITADEL_DEFAULT_INSTRUCTIONS_DIR`
 
-### 3.3 Worktree Isolation & Autonomy Fences
-Add `isolation = "worktree"` to any formula (or `"worktree": { "enabled": true }` in `.citadel/config.json`) to give each Molecule its own sibling Git worktree under `../.citadel-worktrees/`, branch (`citadel/<slug>-<id>`), and unique `PORT` in `.env.worktree`.
+### 3.3 Worktree Isolation, Parallel Slots & Autonomy Fences
+Add `isolation = "worktree"` to any formula (or `"worktree": { "enabled": true, "parallelSlots": 3 }` in `.citadel/config.json`) to give each Molecule or Goal its own sibling Git worktree under `../.citadel-worktrees/`, branch (`citadel/<slug>-<id>`), and unique `PORT` in `.env.worktree`.
+
+- **Parallel warm worktree slots (`worktree.parallelSlots`, default `3`):** When multiple ready Goal tickets have disjoint `affected_files` (and do not touch shared root manifests), Citadel runs them concurrently in reusable warm worktree slots, preserving build caches (`target/`, `node_modules/`), and lands each approved ticket onto the Goal branch via serialized rebase and fast-forward.
+- **Clean-checkout integration gate:** Before `land_worktree` lands a branch on `main` or opens a PR, Citadel verifies the branch in a clean temporary checkout (running `worktree.setupCommand` when configured) to catch untracked or gitignored worktree leaks.
+- **Mechanical proof runner & Tree-SHA cache:** On `submit_work`, Citadel executes required `command` proofs automatically, caches clean-worktree passes in `.citadel/proof-cache.sqlite` keyed by `(HEAD^{tree}, command)` (60-minute TTL), blocks failing submissions before Gatekeeper invocation, and injects `## Mechanically Verified Proofs` into the Gatekeeper prompt.
 
 Configure guardrails under `"autonomy"` in `.citadel/config.json`:
 - `requireHumanApprovalOn`: Glob patterns (default `["**/auth/**", "**/billing/**", "**/migrations/**"]`) that pause execution into `needs_human`.
 - `maxFilesChanged` / `maxLinesChanged`: Mechanical diff-size fences (defaults: `25` files / `1000` lines).
-- `maxRejections`: Maximum Gatekeeper rejections (default: `2`) before escalating to `needs_human`.
+- `maxRejections`: Maximum Gatekeeper rejections (default: `4`) before routing to bounded Architect Triage or escalating to `needs_human`.
+- `maxTriageAttempts` / `triageRole`: Runs a bounded, read-only Architect Triage pass (default: `1` attempt using `"architect"`; set `0` to disable, or override per formula/step via `triage`) when a worker calls `fail_work` or reaches `maxRejections`. Triage calls `resolve_triage` to either reopen with concrete guidance (granting at most 2 remaining Gatekeeper attempts) or escalate to `needs_human` with a plain-language diagnosis. If triage crashes or exits without calling `resolve_triage`, Citadel falls back directly to `needs_human`.
+- `autoDraftGatekeeperLessons`: Controls whether Gatekeeper rejections automatically create Brain lesson candidates (default: `false`).
 - `lightsOut` / `defaultSandboxForLightsOut`: Automatically wraps ACP workers in ephemeral Docker sandboxes mounted strictly to their worktree.
 - `autoMerge`: Allows `GitHubWatcher` to merge passing PRs that stay inside all fences.
 
@@ -250,7 +256,7 @@ To enable auto-merge in `.citadel/config.json`:
 *(By default, `autoMerge` is `false`, so `GitHubWatcher` only tracks PR status and closes out Pearls/worktrees once a human merges the PR.)*
 
 ### 3.5 Project Brain (`.citadel/brain/`)
-Markdown files in `.citadel/brain/concepts/` and `.citadel/brain/decisions/` (ADRs) are indexed in SQLite FTS5 and selectively injected into agent prompts based on each ticket's paths and keywords.
+Markdown files in `.citadel/brain/concepts/` and `.citadel/brain/decisions/` (ADRs) are indexed in SQLite FTS5 and resolved from the main repository root (even when agents run inside isolated worktrees). Citadel always pins `concepts/invariants` and `concepts/architecture` ahead of ticket-matched FTS5 results so cross-cutting invariants stay visible to Workers, Gatekeepers, and Phase Integration Audits.
 
 ### 3.6 Project Rules (`AGENTS.md` Frontmatter)
 `AGENTS.md` in your repository root accepts optional YAML frontmatter that Citadel enforces mechanically on file-access tools:
@@ -339,7 +345,7 @@ Citadel tracks registered repositories in `~/.citadel/projects.json` (rememberin
 When `citadel daemon` is running on `:4141`:
 - **REST API (`/api/*`):** `/api/health`, `/api/config`, `/api/projects`, `/api/models?preset=...`, `/api/pearls`, `/api/molecules`, `/api/goals`, `/api/formulas`, `/api/brain`, `/api/worktrees`.
 - **WebSocket (`/ws`):** Real-time stream of `conductor:status`, `pearl:updated`, `runtime:update`, `decision:requested`, and `worktree:*` events.
-- **MCP Server (`POST /mcp`):** Streamable HTTP MCP exposing `list_tickets`, `get_ticket`, `create_ticket`, `list_formulas`, `instantiate_formula`, `create_goal`, `ask_decision`, `submit_work`, `delegate_task`, `report_progress`, and `approve_ticket`. For stdio-only MCP clients, bridge with `citadel mcp-stdio --url http://127.0.0.1:4141/mcp`.
+- **MCP Server (`POST /mcp`):** Streamable HTTP MCP exposing `list_tickets`, `get_ticket`, `create_ticket`, `list_formulas`, `instantiate_formula`, `create_goal`, `ask_decision`, `submit_work`, `fail_work`, `resolve_triage`, `record_proof`, `approve_work`, `reject_work`, `integrate_worktree`, `delegate_task`, `report_progress`, and `approve_ticket`. For stdio-only MCP clients, bridge with `citadel mcp-stdio --url http://127.0.0.1:4141/mcp`.
 
 ---
 

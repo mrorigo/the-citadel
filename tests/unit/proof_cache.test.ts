@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getCleanTreeSha, ProofCache } from "../../src/core/proof-cache";
+import { normalizeTicketProofs } from "../../src/daemon/routes/workflows";
 
 function git(cwd: string, args: string[]) {
 	const res = spawnSync("git", args, { cwd, encoding: "utf-8" });
@@ -97,5 +98,21 @@ describe("O1: Mechanical ProofRunner & Tree-SHA Cache", () => {
 		// Passing step was cached, failing step was NOT cached
 		expect(cache.lookup(summary.treeSha!, "echo pass")).not.toBeNull();
 		expect(cache.lookup(summary.treeSha!, "echo boom >&2 && exit 1")).toBeNull();
+	});
+
+	test("normalizeTicketProofs accepts object maps, arrays, and Goal commands fallback", () => {
+		const fromObj = normalizeTicketProofs({
+			test: "cargo test --workspace",
+			lint: "cargo clippy --workspace",
+		});
+		expect(fromObj).toEqual([
+			{ kind: "command", label: "test", command: "cargo test --workspace", required: true },
+			{ kind: "command", label: "lint", command: "cargo clippy --workspace", required: true },
+		]);
+
+		const fromFallback = normalizeTicketProofs(undefined, { typecheck: "cargo check" });
+		expect(fromFallback).toEqual([
+			{ kind: "command", label: "typecheck", command: "cargo check", required: true },
+		]);
 	});
 });

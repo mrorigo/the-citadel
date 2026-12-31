@@ -146,6 +146,17 @@ export class WorkflowEngine {
 				if (step.verifier) {
 					finalContext.verifier = step.verifier;
 				}
+				if (step.triage === false) {
+					finalContext.max_triage_attempts = 0;
+				} else if (typeof step.triage === "string") {
+					finalContext.triage_role = step.triage;
+					if (formula.triage?.max_attempts !== undefined) {
+						finalContext.max_triage_attempts = formula.triage.max_attempts;
+					}
+				} else if (formula.triage) {
+					finalContext.triage_role = formula.triage.agent;
+					finalContext.max_triage_attempts = formula.triage.max_attempts;
+				}
 				if (step.proofs?.length) {
 					finalContext.required_proofs = step.proofs;
 				}

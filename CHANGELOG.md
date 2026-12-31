@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.24.0] - 2026-12-31
+
+### Added
+- **Bounded Architect Triage (`resolve_triage`) & Formula Syntax**: Added `autonomy.maxTriageAttempts` (default `1`) and `autonomy.triageRole` (default `"architect"`), formula-level `[triage]` (`agent`, `max_attempts`), step-level `triage = "<role>" | false` (validated by `validateFormula`), and the `resolve_triage` MCP tool. Worker blockers (`fail_work`) and max-rejection loops route once to a read-only Architect Triage turn that either reopens with concrete guidance (capped to <=2 remaining Gatekeeper attempts) or escalates to `needs_human` with a plain-language diagnosis; crashes or no-ops fall back directly to `needs_human`.
+- **Phase Remediation Dismissal (`POST /api/goals/dismiss-remediation`)**: Allows human operators to dismiss remaining Phase Integration Audit remediation findings and pass the Phase Gate cleanly.
+- **Unclosed-Blocker Deadlock Guard**: `Conductor.routeVerifyPearls()` now bounces any `verify` pearl whose `blocks` dependency is not `done` back to `open` instead of deadlocking Gatekeeper against `prl`.
+- **Mechanical `affected_files` Existence Check**: `submit_work` verifies that declared non-glob `affected_files` exist in the worktree before transitioning to `verify`.
+
+### Fixed
+- **Gatekeeper-Before-Launch Guard**: `POST /api/goals/from-plan`, `POST /api/goals/expand-phase`, and `POST /api/goals/dismiss-remediation` now return `409 Conflict` while the source plan/audit pearl is not `done`.
+- **Audit Tab Deduplication**: Removed `record_proof` from Worker ACP prompt hints and collapsed Citadel's per-proof mechanical comments in `submit_work` into a single summary audit line.
+- **Phase Audit Convergence & Brain Pinning**: `BrainProvider` now always pins `concepts/invariants` and `concepts/architecture` ahead of FTS5 results; `verify_phase` prompts reference `# PROJECT BRAIN` instead of a worktree path, include a Round 2+ convergence rule, use stack-agnostic wiring wording, and instruct Gatekeepers to call `approve_work` on valid `verdict: "remediate"` reports.
+- **Proof Normalization, Diff Filtering & ACP Tool Inputs**: Added `normalizeTicketProofs()` supporting object maps, arrays, and Goal command fallbacks; fixed `GET /api/pearls/:id/diff` to check active parallel slots and exclude `.pearls/`; extended ACP `tool_call` input capture to `code`/`script`/`input`/`source`/`patch`/`query`/`path` and JSON fallback.
+
 ## [0.23.0] - 2026-12-29
 
 ### Added

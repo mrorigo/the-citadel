@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
 import { getConfig } from "../config";
 import { evaluateAutonomyPolicy } from "../core/autonomy";
 import { BrainIndex } from "../core/brain";
@@ -6,6 +8,11 @@ import { logger } from "../core/logger";
 import { ProofCache, type RequiredProofSpec } from "../core/proof-cache";
 import { type PearlStatus, PearlStatusSchema, type PearlsClient } from "../core/pearls";
 import { validateSubmissionEvidence } from "../core/submission-evidence";
+import {
+	getLatestTriageEntry,
+	shouldRouteToTriage,
+	type TriageHistoryEntry,
+} from "../core/triage";
 import type { Conductor } from "../services/conductor";
 import { defaultGetChangedFiles } from "../services/github-watcher";
 import { type CreateGoalRequest, GoalRunner } from "../services/goal-runner";
@@ -245,6 +252,56 @@ const MCP_TOOLS = [
 			properties: {
 				pearlId: { type: "string" },
 				feedback: { type: "string" },
+			},
+		},
+	},
+	{
+		name: "resolve_triage",
+		description:
+			"Complete a read-only Architect Triage pass on a blocked/rejected ticket: either reopen it for the worker with concrete guidance or escalate to human review with a plain-language diagnosis.",
+		inputSchema: {
+			type: "object",
+			required: ["pearlId", "decision", "diagnosis"],
+			properties: {
+				pearlId: { type: "string" },
+				decision: {
+					type: "string",
+					enum: ["reopen_with_guidance", "escalate_human"],
+				},
+				diagnosis: {
+					type: "string",
+					description: "Plain-language root cause diagnosis from inspecting the code, diff, and spec.",
+				},
+				guidance: {
+					type: "string",
+					description:
+						"Concrete file-and-line instructions for the worker (required when decision is 'reopen_with_guidance').",
+				},
+				addAffectedFiles: {
+					type: "array",
+					items: { type: "string" },
+					description:
+						"Optional additional relative file paths to append to affected_files if the worker needed to touch another module/crate.",
+				},
+				humanQuestion: {
+					type: "string",
+					description:
+						"Optional plain-language question for the human operator (when decision is 'escalate_human').",
+				},
+				humanOptions: {
+					type: "array",
+					description: "Optional tailored decision options for the human operator.",
+					items: {
+						type: "object",
+						required: ["id", "label"],
+						properties: {
+							id: { type: "string" },
+							label: { type: "string" },
+							rationale: { type: "string" },
+							recommended: { type: "boolean" },
+						},
+					},
+				},
 			},
 		},
 	},
@@ -856,6 +913,20 @@ export class CitadelMcpHandler {
 						`Cannot submit_work on ${pearlId}: pearl is paused in needs_human awaiting a human decision. End your turn and wait for human resolution.`,
 					);
 				}
+				if (current.context?.triage_pending === true) {
+					throw new Error(
+						`Cannot submit_work on ${pearlId}: this is a read-only Architect Triage turn. Call resolve_triage instead.`,
+					);
+				}
+				if (
+					current.status === "open" &&
+					Array.isArray(current.context?.triage_history) &&
+					current.context.triage_history.length > 0
+				) {
+					throw new Error(
+						`Cannot submit_work on ${pearlId}: pearl was just reopened by resolve_triage for the worker. End your turn now.`,
+					);
+				}
 				const evidenceCheck = validateSubmissionEvidence(
 					typeof conductor.getRunEvidence === "function"
 						? conductor.getRunEvidence(pearlId)
@@ -956,6 +1027,49 @@ export class CitadelMcpHandler {
 					}
 				}
 
+				// Resolve workspace for mechanical submission checks (affected_files + command proofs)
+				const runEvForSubmit =
+					typeof conductor.getRunEvidence === "function"
+						? conductor.getRunEvidence(pearlId)
+						: undefined;
+				const wtMoleculeIdForSubmit =
+					(typeof current.context?.worktree_molecule_id === "string" &&
+						current.context.worktree_molecule_id) ||
+					current.parent ||
+					pearlId;
+				const submitWorkspace =
+					runEvForSubmit?.workspacePath ||
+					worktrees?.getTaskSlot(pearlId)?.path ||
+					worktrees?.get(wtMoleculeIdForSubmit)?.path ||
+					brainRootDir;
+
+				// Check that all explicit (non-glob) planned `affected_files` exist on disk before waking Gatekeeper
+				const declaredAffected = Array.isArray(current.context?.affected_files)
+					? (current.context.affected_files as unknown[]).filter(
+							(f): f is string => typeof f === "string" && f.trim().length > 0,
+						)
+					: [];
+				if (!args.noChangesRequired && declaredAffected.length > 0 && submitWorkspace) {
+					const missingAffected = declaredAffected
+						.map((f) => f.trim().replace(/^\.\//, ""))
+						.filter(
+							(rel) =>
+								rel.length > 0 &&
+								!rel.endsWith("/") &&
+								!rel.includes("*") &&
+								!rel.includes("?") &&
+								!rel.includes("[") &&
+								!isAbsolute(rel) &&
+								!rel.startsWith(".."),
+						)
+						.filter((rel) => !existsSync(join(submitWorkspace, rel)));
+					if (missingAffected.length > 0) {
+						throw new Error(
+							`Cannot submit_work on ${pearlId}: planned affected_files are missing on disk: ${missingAffected.join(", ")}. Create and test all planned target files, commit your changes, and call submit_work again.`,
+						);
+					}
+				}
+
 				// O1: Mechanically run required command proofs on submit_work with a clean-worktree tree-SHA cache.
 				// Failures return immediately to the Worker without burning a Gatekeeper session; passes are
 				// recorded as `citadel-mechanical` so the Gatekeeper can skip re-running identical commands.
@@ -970,30 +1084,16 @@ export class CitadelMcpHandler {
 						rp.command.trim().length > 0,
 				);
 				let mergedProofs: Array<Record<string, unknown>> | undefined;
-				const mechanicalComments: string[] = [];
+				let mechanicalSummaryComment: string | undefined;
 
-				if (!args.noChangesRequired && hasCommandProofs && brainRootDir) {
-					const runEv =
-						typeof conductor.getRunEvidence === "function"
-							? conductor.getRunEvidence(pearlId)
-							: undefined;
-					const wtMoleculeId =
-						(typeof current.context?.worktree_molecule_id === "string" &&
-							current.context.worktree_molecule_id) ||
-						current.parent ||
-						pearlId;
-					const proofWorkspace =
-						runEv?.workspacePath ||
-						worktrees?.getTaskSlot(pearlId)?.path ||
-						worktrees?.get(wtMoleculeId)?.path ||
-						brainRootDir;
-
+				if (!args.noChangesRequired && hasCommandProofs && brainRootDir && submitWorkspace) {
 					const proofCache = new ProofCache(brainRootDir);
 					try {
-						const proofRun = proofCache.runRequiredCommandProofs(proofWorkspace, reqProofs);
+						const proofRun = proofCache.runRequiredCommandProofs(submitWorkspace, reqProofs);
 						const existingProofs = Array.isArray(current.context?.proofs)
 							? [...(current.context.proofs as Array<Record<string, unknown>>)]
 							: [];
+						const summaryParts: string[] = [];
 						for (const r of proofRun.results) {
 							existingProofs.push({
 								kind: "command",
@@ -1007,9 +1107,12 @@ export class CitadelMcpHandler {
 								cached: r.cached,
 								duration_ms: r.durationMs,
 							});
-							mechanicalComments.push(
-								`Mechanical proof [${r.ok ? "PASS" : "FAIL"}${r.cached ? " · cached" : ""}] (${r.durationMs}ms): ${r.label}`,
+							summaryParts.push(
+								`${r.label} (${r.ok ? (r.cached ? "cached" : `${r.durationMs}ms`) : `FAIL exit ${r.exitCode}`})`,
 							);
+						}
+						if (summaryParts.length > 0) {
+							mechanicalSummaryComment = `Mechanical proofs [${proofRun.allPassed ? "PASS" : "FAIL"}]: ${summaryParts.join(" · ")}`;
 						}
 						mergedProofs = existingProofs;
 
@@ -1021,8 +1124,8 @@ export class CitadelMcpHandler {
 									proofs: existingProofs,
 								},
 							});
-							for (const cmt of mechanicalComments) {
-								await pearls.addComment(pearlId, cmt);
+							if (mechanicalSummaryComment) {
+								await pearls.addComment(pearlId, mechanicalSummaryComment);
 							}
 							conductor.emitEvent("pearl:updated", { pearlId, pearl: updatedFail });
 							throw new Error(
@@ -1057,8 +1160,8 @@ export class CitadelMcpHandler {
 					output,
 					...(nextContext ? { context: nextContext } : {}),
 				});
-				for (const cmt of mechanicalComments) {
-					await pearls.addComment(pearlId, cmt);
+				if (mechanicalSummaryComment) {
+					await pearls.addComment(pearlId, mechanicalSummaryComment);
 				}
 				await pearls.addComment(
 					pearlId,
@@ -1282,13 +1385,61 @@ export class CitadelMcpHandler {
 						`Cannot fail_work on ${pearlId}: pearl is paused in needs_human awaiting a human decision. End your turn and wait for human resolution.`,
 					);
 				}
+
+				let autonomyCfg: { triageRole?: string; maxTriageAttempts?: number } | undefined;
+				try {
+					autonomyCfg = getConfig().autonomy;
+				} catch {
+					// Use defaults when config not loaded
+				}
+				const triageDecision = shouldRouteToTriage(existing, autonomyCfg);
+				if (triageDecision.route) {
+					conductor.getQueueInstance().clearSession(pearlId);
+					const triageLabels = Array.from(
+						new Set([...(existing.labels || []), "triage:active"]),
+					);
+					const updated = await pearls.update(pearlId, {
+						status: "open",
+						labels: triageLabels,
+						context: {
+							...(existing.context || {}),
+							triage_pending: true,
+							triage_count: triageDecision.attempt,
+							triage_role: triageDecision.role,
+							triage_trigger: "worker_failed",
+							triage_reason: reason,
+							last_failure_reason: reason,
+						},
+					});
+					await pearls.addComment(
+						pearlId,
+						`Worker reported blocker — routing to Architect Triage (${triageDecision.attempt}/${triageDecision.maxAttempts}, role: ${triageDecision.role}): ${reason}`,
+					);
+					conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+					conductor.pauseRunForDecision(pearlId);
+					return {
+						status: "triage",
+						pearl: updated,
+						triage: triageDecision,
+						message: `Routed blocker on ${pearlId} to Architect Triage (${triageDecision.attempt}/${triageDecision.maxAttempts}). STOP and end your turn now.`,
+					};
+				}
+
 				const labels = Array.from(
 					new Set([...(existing.labels || []), "hitl", "hitl:decision", "escalation"]),
 				);
+				const priorTriage = getLatestTriageEntry(existing);
 				const pendingDecision = {
 					id: `dec-${Date.now().toString(36)}`,
 					source: "worker_failed",
 					question: `Worker reported a blocker on this ticket: ${reason}`,
+					...(priorTriage
+						? {
+								triage_diagnosis: priorTriage.diagnosis,
+								triage_guidance: priorTriage.guidance,
+								triage_attempt: priorTriage.attempt,
+							}
+						: {}),
 					allow_free_text: true,
 					created_at: new Date().toISOString(),
 					options: [
@@ -1315,6 +1466,7 @@ export class CitadelMcpHandler {
 					labels,
 					context: {
 						...(existing.context || {}),
+						triage_pending: false,
 						pending_decision: pendingDecision,
 						last_failure_reason: reason,
 					},
@@ -1329,6 +1481,177 @@ export class CitadelMcpHandler {
 					pearl: updated,
 					decision: pendingDecision,
 					message: `Escalated blocker on ${pearlId} to human review. STOP and end your turn now.`,
+				};
+			}
+
+			case "resolve_triage": {
+				const pearlId = String(args.pearlId);
+				const decision = String(args.decision || "");
+				const diagnosis = String(args.diagnosis || "").trim();
+				const guidance = typeof args.guidance === "string" ? args.guidance.trim() : "";
+				const addAffectedFiles = Array.isArray(args.addAffectedFiles)
+					? args.addAffectedFiles.map(String).filter((f) => f.trim().length > 0)
+					: [];
+
+				if (decision !== "reopen_with_guidance" && decision !== "escalate_human") {
+					throw new Error("resolve_triage decision must be 'reopen_with_guidance' or 'escalate_human'.");
+				}
+				if (!diagnosis) {
+					throw new Error("resolve_triage requires a non-empty diagnosis.");
+				}
+				if (decision === "reopen_with_guidance" && !guidance) {
+					throw new Error("resolve_triage with decision='reopen_with_guidance' requires concrete guidance.");
+				}
+
+				const current = await pearls.get(pearlId);
+				const existingCtx = (current.context || {}) as Record<string, any>;
+				const attempt = Number(existingCtx.triage_count || 1);
+				const role = String(existingCtx.triage_role || "architect");
+				const trigger =
+					existingCtx.triage_trigger === "max_rejections" ? "max_rejections" : "worker_failed";
+				const prevHistory: TriageHistoryEntry[] = Array.isArray(existingCtx.triage_history)
+					? [...(existingCtx.triage_history as TriageHistoryEntry[])]
+					: [];
+
+				const entry: TriageHistoryEntry = {
+					attempt,
+					trigger,
+					role,
+					decision,
+					diagnosis,
+					...(guidance ? { guidance } : {}),
+					...(addAffectedFiles.length > 0 ? { added_files: addAffectedFiles } : {}),
+					resolved_at: new Date().toISOString(),
+				};
+				prevHistory.push(entry);
+
+				let maxRejections = 4;
+				try {
+					maxRejections = getConfig().autonomy?.maxRejections ?? 4;
+				} catch {
+					// Use default
+				}
+
+				const baseLabels = (current.labels || []).filter((l) => l !== "triage:active");
+
+				if (decision === "reopen_with_guidance") {
+					conductor.getQueueInstance().clearSession(pearlId);
+					const existingFiles = Array.isArray(existingCtx.affected_files)
+						? (existingCtx.affected_files as string[])
+						: [];
+					const mergedFiles =
+						addAffectedFiles.length > 0
+							? Array.from(new Set([...existingFiles, ...addAffectedFiles]))
+							: existingFiles;
+					// Grant at most 2 remaining Gatekeeper attempts after triage guidance (no full reset).
+					const nextRejectionFloor = Math.max(0, maxRejections - 2);
+					const nextRejections = Math.min(
+						Number(existingCtx.rejection_count || 0),
+						nextRejectionFloor,
+					);
+
+					const updated = await pearls.update(pearlId, {
+						status: "open",
+						labels: Array.from(new Set([...baseLabels, "triage:guided"])),
+						// @ts-expect-error remove_labels is supported by PearlsClient.update
+						remove_labels: ["triage:active"],
+						context: {
+							...existingCtx,
+							triage_pending: false,
+							triage_history: prevHistory,
+							rejection_count: nextRejections,
+							...(mergedFiles.length > 0 ? { affected_files: mergedFiles } : {}),
+						},
+					});
+					await pearls.addComment(
+						pearlId,
+						`Architect Triage (${attempt}) → reopened with guidance:\n- Diagnosis: ${diagnosis}\n- Guidance: ${guidance}${addAffectedFiles.length > 0 ? `\n- Added affected_files: ${addAffectedFiles.join(", ")}` : ""}`,
+					);
+					conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+					if (typeof conductor.completeTriageTurn === "function") {
+						conductor.completeTriageTurn(pearlId);
+					}
+					return {
+						status: "open",
+						decision,
+						pearl: updated,
+						message: `Reopened ${pearlId} for worker with Architect Triage guidance. STOP and end your turn now.`,
+					};
+				}
+
+				// decision === "escalate_human"
+				const rawOptions = Array.isArray(args.humanOptions)
+					? (args.humanOptions as Array<{
+							id: string;
+							label: string;
+							rationale?: string;
+							recommended?: boolean;
+						}>)
+					: [];
+				const options =
+					rawOptions.length > 0
+						? rawOptions
+						: [
+								{
+									id: "retry",
+									label: "Send back to worker with guidance",
+									rationale: guidance || "Reopen the ticket with your guidance below",
+									recommended: true,
+								},
+								{
+									id: "approve",
+									label: "Accept current work and mark done",
+									rationale: "Accept committed work as sufficient and unblock downstream tickets",
+								},
+								{
+									id: "close_failed",
+									label: "Close ticket as failed",
+									rationale: "Mark ticket closed with the failed label",
+								},
+							];
+				const question =
+					typeof args.humanQuestion === "string" && args.humanQuestion.trim()
+						? args.humanQuestion.trim()
+						: `Architect Triage escalated this ticket: ${diagnosis}`;
+				const pendingDecision = {
+					id: `dec-${Date.now().toString(36)}`,
+					source: "architect_triage",
+					question,
+					triage_diagnosis: diagnosis,
+					...(guidance ? { triage_guidance: guidance } : {}),
+					triage_attempt: attempt,
+					allow_free_text: true,
+					created_at: new Date().toISOString(),
+					options,
+				};
+
+				const updated = await pearls.update(pearlId, {
+					status: "needs_human",
+					labels: Array.from(
+						new Set([...baseLabels, "triage:escalated", "hitl", "hitl:decision", "escalation"]),
+					),
+					// @ts-expect-error remove_labels is supported by PearlsClient.update
+					remove_labels: ["triage:active"],
+					context: {
+						...existingCtx,
+						triage_pending: false,
+						triage_history: prevHistory,
+						pending_decision: pendingDecision,
+					},
+				});
+				await pearls.addComment(
+					pearlId,
+					`Architect Triage (${attempt}) → escalated to human:\n- Diagnosis: ${diagnosis}`,
+				);
+				conductor.emitEvent("decision:requested", { pearlId, decision: pendingDecision });
+				conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+				conductor.pauseRunForDecision(pearlId);
+				return {
+					status: "needs_human",
+					decision,
+					pearl: updated,
+					pending_decision: pendingDecision,
+					message: `Escalated ${pearlId} to human review with diagnosis. STOP and end your turn now.`,
 				};
 			}
 
@@ -1570,17 +1893,60 @@ export class CitadelMcpHandler {
 				prevHistory.push(feedback);
 
 				if (nextRejections >= maxRejections) {
+					let autonomyCfg: { triageRole?: string; maxTriageAttempts?: number } | undefined;
+					try {
+						autonomyCfg = getConfig().autonomy;
+					} catch {
+						// Use defaults
+					}
+					const triageDecision = shouldRouteToTriage(current, autonomyCfg);
+					if (triageDecision.route) {
+						const triageLabels = Array.from(
+							new Set([...(current.labels || []), "triage:active"]),
+						);
+						const updated = await pearls.update(pearlId, {
+							status: "open",
+							labels: triageLabels,
+							context: {
+								...existingCtx,
+								rejection_count: nextRejections,
+								last_rejection_feedback: feedback,
+								rejection_history: prevHistory,
+								triage_pending: true,
+								triage_count: triageDecision.attempt,
+								triage_role: triageDecision.role,
+								triage_trigger: "max_rejections",
+								triage_reason: feedback,
+							},
+						});
+						await pearls.addComment(
+							pearlId,
+							`Reached ${nextRejections}/${maxRejections} Gatekeeper rejections — routing to Architect Triage (${triageDecision.attempt}/${triageDecision.maxAttempts}, role: ${triageDecision.role}): ${feedback}`,
+						);
+						conductor.emitEvent("pearl:updated", { pearlId, pearl: updated });
+						return { status: "triage", rejections: nextRejections, triage: triageDecision, pearl: updated };
+					}
+
+					const priorTriage = getLatestTriageEntry(current);
 					const updated = await pearls.update(pearlId, {
 						status: "needs_human",
 						labels: Array.from(new Set([...(current.labels || []), "needs_human", "escalation"])),
 						context: {
 							...existingCtx,
+							triage_pending: false,
 							rejection_count: nextRejections,
 							last_rejection_feedback: feedback,
 							rejection_history: prevHistory,
 							pending_decision: {
 								source: "gatekeeper_rejection",
 								question: `Gatekeeper rejected this ticket ${nextRejections} times. Latest feedback: ${feedback}`,
+								...(priorTriage
+									? {
+											triage_diagnosis: priorTriage.diagnosis,
+											triage_guidance: priorTriage.guidance,
+											triage_attempt: priorTriage.attempt,
+										}
+									: {}),
 								options: [
 									{ id: "approve", label: "Approve anyway", rationale: "Accept current work and move forward" },
 									{ id: "retry", label: "Send back to worker", rationale: "Reset rejection counter and retry with guidance" },

@@ -660,10 +660,13 @@ export class GoalRunner {
 			exitCriteria ? `- Phase exit criteria: ${exitCriteria}` : "",
 			"",
 			"## Audit Checklist (Read-Only — Do NOT Edit Files)",
-			"1. **End-to-End Wiring (No Island Modules):** Verify that every new module, config field, public option, route, UI control, or API surface added in this phase is actually wired through the project's **real production entrypoints** (not left behind `::default()` bypasses, dead config parsers, or stubbed trait methods).",
-			"2. **Project Invariants:** Check `.citadel/brain/concepts/invariants.md` (and `architecture.md`) and verify no ticket in this phase violated a cross-cutting invariant (isolation, security, immutability, fail-closed validation, etc.).",
+			"1. **End-to-End Wiring (No Island Modules):** Verify that every new module, config field, public option, route, UI control, or API surface added in this phase is actually wired through the project's **real production entrypoints** (not left behind default-value bypasses, dead config parsers, or stubbed interface/adapter methods).",
+			"2. **Project Invariants:** Check the **Project Invariants** and **Architecture** concepts injected in your `# PROJECT BRAIN` system instructions and verify no ticket in this phase violated a cross-cutting invariant (isolation, security, immutability, fail-closed validation, etc.). Note: `.citadel/brain/` lives in the main repository, not inside isolated Git worktrees — do NOT treat a missing `.citadel/brain/` file inside the worktree as a code defect or create a remediation ticket to add it.",
 			"3. **Docs, Schemas & Help Consistency:** Verify companion docs, schemas, manifests, and help text match the actual implementation.",
 			"4. **Exit Criteria:** Confirm the phase's exit criteria are met on the assembled worktree, not only in isolated unit tests.",
+			isRemediation
+				? `5. **Re-Verify Convergence Rule (Round #${auditRound}):** Confirm the prior remediation tickets fixed the reported gaps without regressions. Only emit \`verdict: "remediate"\` if a **blocking** end-to-end wiring defect, invariant violation, or core contract breakage remains — do NOT open further remediation rounds for minor or secondary edge cases.`
+				: "",
 			"",
 			"## Output Contract",
 			"Call `submit_work` with `noChangesRequired: true` and `output` JSON:",

@@ -238,12 +238,20 @@ export class BrainProvider implements InstructionProvider {
 			const query = [pearl?.title, pearl?.description].filter(Boolean).join(" ");
 			const tags = (ctx.labels || []).map((l) => (l.includes(":") ? l.split(":")[1] || l : l));
 
-			const entries = brain.resolveForTicket({
+			const resolved = brain.resolveForTicket({
 				query,
 				affectedPaths,
 				tags,
 				limit: 5,
 			});
+			// Always pin foundational project concepts (`invariants` and `architecture`) if present
+			// so FTS ranking can never crowd out cross-cutting project invariants.
+			const allEntries = brain.listEntries();
+			const pinned = ["concepts/invariants", "concepts/architecture"]
+				.map((id) => allEntries.find((e) => e.id === id))
+				.filter((e): e is NonNullable<typeof e> => Boolean(e));
+			const seenIds = new Set(pinned.map((e) => e.id));
+			const entries = [...pinned, ...resolved.filter((e) => !seenIds.has(e.id))];
 			if (entries.length === 0) return null;
 
 			const formatted = entries

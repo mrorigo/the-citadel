@@ -22,6 +22,11 @@ export const FormulaProofSchema = z.object({
 	required: z.boolean().default(true),
 });
 
+export const FormulaTriageSchema = z.object({
+	agent: z.string().default("architect"),
+	max_attempts: z.number().int().min(0).max(3).default(1),
+});
+
 export const FormulaStepSchema = z.object({
 	id: z.string(),
 	title: z.string(),
@@ -42,6 +47,7 @@ export const FormulaStepSchema = z.object({
 	labels: z.array(z.string()).optional(), // Custom labels for the pearl
 	agent: z.string().optional(), // Agent role assigned to perform this step
 	verifier: z.string().optional(), // Gatekeeper role assigned to verify this step
+	triage: z.union([z.string(), z.literal(false)]).optional(), // Triage role on blocker/max-rejections, or false to escalate straight to human
 	proofs: z.array(FormulaProofSchema).optional(), // Required proof/acceptance artifacts
 });
 
@@ -49,6 +55,7 @@ export const FormulaSchema = z.object({
 	formula: z.string(),
 	description: z.string(),
 	isolation: z.enum(["worktree", "none"]).optional(),
+	triage: FormulaTriageSchema.optional(),
 	vars: z.record(z.string(), FormulaVariableSchema).optional(),
 	prompts: z.record(z.string(), z.string()).optional(), // Add this: { worker: "...", router: "..." }
 	mcp_resources: z.record(z.string(), z.array(z.string())).optional(),

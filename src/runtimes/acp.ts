@@ -260,12 +260,34 @@ export class ACPRuntime implements WorkerRuntime {
 					req.onUpdate?.({ kind: "thought", content: text, raw: update });
 				} else if (update.sessionUpdate === "tool_call") {
 					const rawUpdate = update as Record<string, any>;
-					const rawCmd = rawUpdate.rawInput?.command;
-					const cmdText = Array.isArray(rawCmd)
+					const rawInput = rawUpdate.rawInput;
+					const rawCmd = rawInput?.command ?? rawInput?.cmd;
+					let inputText: string | undefined = Array.isArray(rawCmd)
 						? rawCmd.map(String).join(" ")
-						: typeof rawCmd === "string"
+						: typeof rawCmd === "string" && rawCmd.trim()
 							? rawCmd
 							: undefined;
+					if (!inputText && rawInput && typeof rawInput === "object") {
+						for (const key of ["code", "script", "input", "source", "patch", "query", "path"]) {
+							const val = rawInput[key];
+							if (typeof val === "string" && val.trim()) {
+								inputText = val;
+								break;
+							}
+						}
+						if (!inputText && Object.keys(rawInput).length > 0) {
+							try {
+								inputText = JSON.stringify(rawInput, null, 2);
+							} catch {
+								// ignore non-serializable payload
+							}
+						}
+					} else if (!inputText && typeof rawInput === "string" && rawInput.trim()) {
+						inputText = rawInput;
+					}
+					if (inputText && inputText.length > 4000) {
+						inputText = `${inputText.slice(0, 4000)}\n...(truncated)`;
+					}
 					const resolvedName =
 						(typeof update.title === "string" && update.title.trim()) ||
 						(typeof rawUpdate.name === "string" && rawUpdate.name.trim()) ||
@@ -274,7 +296,7 @@ export class ACPRuntime implements WorkerRuntime {
 					req.onUpdate?.({
 						kind: "tool_call",
 						toolName: resolvedName,
-						content: cmdText,
+						content: inputText,
 						toolCallId: update.toolCallId,
 						status: update.status,
 						raw: update,

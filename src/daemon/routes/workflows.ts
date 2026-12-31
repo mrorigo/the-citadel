@@ -23,6 +23,76 @@ export interface WorkflowRouteContext {
 	json: (data: unknown, status?: number) => Response;
 }
 
+export interface NormalizedTicketProof {
+	kind: "command" | "file" | "pr" | "manual";
+	label: string;
+	command?: string;
+	path?: string;
+	required: boolean;
+}
+
+/**
+ * Normalizes architect-emitted `proofs` in any of three shapes:
+ * - Array of strings (`["cargo test"]`)
+ * - Array of objects (`[{ kind, label, command, required }]`)
+ * - Key-value command map (`{ test: "cargo test", lint: "cargo clippy" }`)
+ * Falls back to Goal `commands` map if no explicit proofs were emitted.
+ */
+export function normalizeTicketProofs(
+	rawProofs: unknown,
+	fallbackCommands?: Record<string, unknown>,
+): NormalizedTicketProof[] | undefined {
+	if (Array.isArray(rawProofs) && rawProofs.length > 0) {
+		return rawProofs
+			.map((p: any): NormalizedTicketProof | null => {
+				if (typeof p === "string") {
+					const cmd = p.trim();
+					return cmd ? { kind: "command", label: cmd, command: cmd, required: true } : null;
+				}
+				if (p && typeof p === "object") {
+					const cmd = typeof p.command === "string" ? p.command.trim() : undefined;
+					const path = typeof p.path === "string" ? p.path.trim() : undefined;
+					const label = String(p.label || cmd || path || "check").trim();
+					return {
+						kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
+						label,
+						...(cmd ? { command: cmd } : {}),
+						...(path ? { path } : {}),
+						required: p.required !== false,
+					};
+				}
+				return null;
+			})
+			.filter((x): x is NormalizedTicketProof => x !== null);
+	}
+
+	if (rawProofs && typeof rawProofs === "object" && !Array.isArray(rawProofs)) {
+		const mapped = Object.entries(rawProofs as Record<string, unknown>)
+			.filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+			.map(([k, v]) => ({
+				kind: "command" as const,
+				label: k.trim(),
+				command: String(v).trim(),
+				required: true,
+			}));
+		if (mapped.length > 0) return mapped;
+	}
+
+	if (fallbackCommands && typeof fallbackCommands === "object") {
+		const mapped = Object.entries(fallbackCommands)
+			.filter(([, v]) => typeof v === "string" && v.trim().length > 0)
+			.map(([k, v]) => ({
+				kind: "command" as const,
+				label: k.trim(),
+				command: String(v).trim(),
+				required: true,
+			}));
+		if (mapped.length > 0) return mapped;
+	}
+
+	return undefined;
+}
+
 export async function handleWorkflowRoutes(
 	ctx: WorkflowRouteContext,
 	req: Request,
@@ -96,6 +166,14 @@ export async function handleWorkflowRoutes(
 		let plan = body.plan;
 		if (body.pearlId) {
 			sourcePearl = await ctx.pearls.get(body.pearlId);
+			if (sourcePearl.status !== "done") {
+				return ctx.json(
+					{
+						error: `Plan pearl ${sourcePearl.id} is still in status '${sourcePearl.status}'. Wait for Gatekeeper verification to complete before launching.`,
+					},
+					409,
+				);
+			}
 			if (!plan && sourcePearl.output && typeof sourcePearl.output === "object") {
 				plan = sourcePearl.output as Record<string, any>;
 			}
@@ -258,16 +336,16 @@ export async function handleWorkflowRoutes(
 		}
 		const includedKeys = new Set(rawTickets.map((t, idx) => resolveTicketKey(t, idx)));
 
+		const planCommands =
+			plan.commands && typeof plan.commands === "object"
+				? (plan.commands as Record<string, unknown>)
+				: undefined;
 		const tickets = rawTickets.map((t, idx) => {
 			const key = resolveTicketKey(t, idx);
 			const descFromSteps = Array.isArray(t.steps)
 				? t.steps.map((s: unknown) => `- ${String(s)}`).join("\n")
 				: undefined;
-			const rawProofs = Array.isArray(t.proofs)
-				? t.proofs
-				: Array.isArray(t.acceptance)
-					? t.acceptance
-					: undefined;
+			const rawProofs = t.proofs !== undefined ? t.proofs : t.acceptance;
 			const rawFiles = Array.isArray(t.affected_files)
 				? t.affected_files
 				: Array.isArray(t.affectedFiles)
@@ -291,19 +369,7 @@ export async function handleWorkflowRoutes(
 				labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
 				dependsOn: rawDeps ? rawDeps.map(String).filter((d) => includedKeys.has(d)) : undefined,
 				affectedFiles: rawFiles ? rawFiles.map(String) : undefined,
-				proofs: rawProofs
-					? rawProofs.map((p: any) =>
-							typeof p === "string"
-								? { kind: "command" as const, label: p, command: p, required: true }
-								: {
-										kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
-										label: String(p.label || p.command || "check"),
-										command: p.command ? String(p.command) : undefined,
-										path: p.path ? String(p.path) : undefined,
-										required: p.required !== false,
-									},
-						)
-					: undefined,
+				proofs: normalizeTicketProofs(rawProofs, planCommands),
 			};
 		});
 
@@ -345,6 +411,14 @@ export async function handleWorkflowRoutes(
 			return ctx.json({ error: "Missing required field: pearlId" }, 400);
 		}
 		const sourcePearl = await ctx.pearls.get(body.pearlId);
+		if (sourcePearl.status !== "done") {
+			return ctx.json(
+				{
+					error: `Phase plan pearl ${sourcePearl.id} is still in status '${sourcePearl.status}'. Wait for Gatekeeper verification to complete before launching.`,
+				},
+				409,
+			);
+		}
 		const plan =
 			sourcePearl.output && typeof sourcePearl.output === "object"
 				? (sourcePearl.output as Record<string, any>)
@@ -365,16 +439,16 @@ export async function handleWorkflowRoutes(
 			return ctx.json({ error: "No tickets selected to launch." }, 400);
 		}
 		const includedKeys = new Set(rawTickets.map((t, idx) => resolveKey(t, idx)));
+		const phaseCommands =
+			sourcePearl.context?.commands && typeof sourcePearl.context.commands === "object"
+				? (sourcePearl.context.commands as Record<string, unknown>)
+				: undefined;
 		const tickets = rawTickets.map((t, idx) => {
 			const key = resolveKey(t, idx);
 			const descFromSteps = Array.isArray(t.steps)
 				? t.steps.map((s: unknown) => `- ${String(s)}`).join("\n")
 				: undefined;
-			const rawProofs = Array.isArray(t.proofs)
-				? t.proofs
-				: Array.isArray(t.acceptance)
-					? t.acceptance
-					: undefined;
+			const rawProofs = t.proofs !== undefined ? t.proofs : t.acceptance;
 			const rawFiles = Array.isArray(t.affected_files)
 				? t.affected_files
 				: Array.isArray(t.affectedFiles)
@@ -397,19 +471,7 @@ export async function handleWorkflowRoutes(
 				labels: Array.isArray(t.labels) ? t.labels.map(String) : undefined,
 				dependsOn: rawDeps ? rawDeps.map(String).filter((d) => includedKeys.has(d)) : undefined,
 				affectedFiles: rawFiles ? rawFiles.map(String) : undefined,
-				proofs: rawProofs
-					? rawProofs.map((p: any) =>
-							typeof p === "string"
-								? { kind: "command" as const, label: p, command: p, required: true }
-								: {
-										kind: (p.kind || "command") as "command" | "file" | "pr" | "manual",
-										label: String(p.label || p.command || "check"),
-										command: p.command ? String(p.command) : undefined,
-										path: p.path ? String(p.path) : undefined,
-										required: p.required !== false,
-									},
-						)
-					: undefined,
+				proofs: normalizeTicketProofs(rawProofs, phaseCommands),
 			};
 		});
 
@@ -433,6 +495,51 @@ export async function handleWorkflowRoutes(
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: sourcePearl.id, pearl: updated });
 		ctx.conductor.emitEvent("pearl:updated", { pearlId: expanded.gateId });
 		return ctx.json(expanded, 201);
+	}
+
+	if (method === "POST" && path === "/api/goals/dismiss-remediation") {
+		const body = (await req.json()) as { pearlId?: string };
+		if (!body.pearlId) {
+			return ctx.json({ error: "Missing required field: pearlId" }, 400);
+		}
+		const sourcePearl = await ctx.pearls.get(body.pearlId);
+		if (sourcePearl.status !== "done") {
+			return ctx.json(
+				{
+					error: `Audit pearl ${sourcePearl.id} is still in status '${sourcePearl.status}'. Wait for Gatekeeper verification to complete before dismissing.`,
+				},
+				409,
+			);
+		}
+		const gateId =
+			typeof sourcePearl.context?.phase_gate_id === "string"
+				? sourcePearl.context.phase_gate_id
+				: sourcePearl.parent;
+		if (!gateId) {
+			return ctx.json({ error: `Pearl ${body.pearlId} has no associated Phase Gate.` }, 400);
+		}
+		const updatedSource = await ctx.pearls.update(sourcePearl.id, {
+			context: {
+				...(sourcePearl.context || {}),
+				dispatched_goal_id: "dismissed",
+			},
+		});
+		await ctx.pearls.addComment(
+			sourcePearl.id,
+			`Remediation findings dismissed by human — passing Phase Gate \`${gateId}\`.`,
+		);
+		const updatedGate = await ctx.pearls.update(gateId, {
+			// @ts-expect-error remove_labels is supported by PearlsClient.update
+			remove_labels: ["phase:awaiting-remediation"],
+		});
+		await ctx.pearls.addComment(
+			gateId,
+			`Phase remediation dismissed by human on \`${sourcePearl.id}\` — closing gate.`,
+		);
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: sourcePearl.id, pearl: updatedSource });
+		ctx.conductor.emitEvent("pearl:updated", { pearlId: gateId, pearl: updatedGate });
+		await ctx.conductor.tryAutoCloseContainer(updatedGate).catch(() => {});
+		return ctx.json({ dismissed: true, pearlId: sourcePearl.id, gateId });
 	}
 
 	if (method === "POST" && path === "/api/molecules") {

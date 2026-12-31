@@ -32,6 +32,12 @@ export function validateFormula(
 	}
 
 	// 2. Check missing `needs` targets, `on_failure` targets, and unknown roles
+	if (configuredRoles && formula.triage?.agent && !configuredRoles.has(formula.triage.agent)) {
+		issues.push({
+			severity: "warning",
+			message: `Formula '${formula.formula}' targets unconfigured triage role '${formula.triage.agent}'`,
+		});
+	}
 	for (const step of formula.steps) {
 		for (const dep of step.needs || []) {
 			if (!stepIds.has(dep)) {
@@ -62,6 +68,13 @@ export function validateFormula(
 					severity: "warning",
 					stepId: step.id,
 					message: `Step '${step.id}' targets unconfigured verifier role '${step.verifier}'`,
+				});
+			}
+			if (typeof step.triage === "string" && !configuredRoles.has(step.triage)) {
+				issues.push({
+					severity: "warning",
+					stepId: step.id,
+					message: `Step '${step.id}' targets unconfigured triage role '${step.triage}'`,
 				});
 			}
 		}

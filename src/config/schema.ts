@@ -96,6 +96,8 @@ export const ConfigSchema = z.object({
 			maxFilesChanged: z.number().int().positive().default(25),
 			maxLinesChanged: z.number().int().positive().default(1000),
 			maxRejections: z.number().int().min(1).default(4),
+			maxTriageAttempts: z.number().int().min(0).max(3).default(1),
+			triageRole: z.string().default("architect"),
 			autoDraftGatekeeperLessons: z.boolean().default(false),
 			maxCostUsdPerTicket: z.number().positive().optional(),
 			maxCostUsdPerMolecule: z.number().positive().optional(),

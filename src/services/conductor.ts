@@ -23,6 +23,7 @@ import {
 	captureGitHead,
 	computeGitDelta,
 } from "../core/submission-evidence";
+import { formatTriageGuidanceSection, type TriageHistoryEntry } from "../core/triage";
 import { getQueue, type WorkQueue } from "../core/queue";
 import { RuntimeRegistry, type RuntimeActivityState, type RuntimeMcpServerConfig, type RuntimeOverride, type RuntimeTelemetry, type RuntimeUpdateEvent } from "../runtimes";
 import type { ActivityStore, UsageSummary } from "../core/activity-store";
@@ -218,6 +219,7 @@ export class Conductor extends EventEmitter {
 	private parallelSlotPearlIds = new Set<string>();
 	private activeRunControllers = new Map<string, AbortController>();
 	private decisionPausedRuns = new Set<string>();
+	private completedTriageRuns = new Set<string>();
 	private activityStore?: ActivityStore;
 
 	constructor(
@@ -436,6 +438,14 @@ export class Conductor extends EventEmitter {
 									prompt = `${humanDecisionsSection}\n\n${prompt}`;
 								}
 
+								const isTriageTurn = pearl.context?.triage_pending === true;
+								if (!isTriageTurn) {
+									const triageGuidance = formatTriageGuidanceSection(pearl);
+									if (triageGuidance) {
+										prompt = `${triageGuidance.trim()}\n\n${prompt}`;
+									}
+								}
+
 								const followUp = pearl.context?.follow_up_message;
 								if (typeof followUp === "string" && followUp.trim().length > 0) {
 									prompt = `# HUMAN FOLLOW-UP FEEDBACK\n${followUp.trim()}\n\n${prompt}`;
@@ -450,8 +460,51 @@ export class Conductor extends EventEmitter {
 								if (ticket.retry_count > 0) {
 									prompt = `# RETRY ATTEMPT #${ticket.retry_count}\n\n${prompt}\n\n**IMPORTANT**: Your previous attempt for this task was interrupted (possibly due to step limits or unexpected exit). Please resume where you left off. Check the logs and current state to avoid repeating work.`;
 								}
-								if (runtime.name === "acp") {
-									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server (e.g. \`submit_work\`, \`ask_decision\`, \`record_proof\`, \`fail_work\`).\n- If a target file or test fixture listed in this ticket does not exist yet, **create it** — do NOT treat missing target files as a blocker.\n- If a build, typecheck, or test command fails, read the error, fix the code, and re-run until green. Do NOT call \`fail_work\` for fixable compile/test errors.\n- When your changes and tests are complete and committed, call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`.`;
+								if (isTriageTurn) {
+									const triageAttempt = Number(pearl.context?.triage_count || 1);
+									const triageTrigger =
+										pearl.context?.triage_trigger === "max_rejections"
+											? "repeated Gatekeeper rejections"
+											: "worker-reported blocker (fail_work)";
+									const triageReason = String(
+										pearl.context?.triage_reason || pearl.context?.last_failure_reason || "",
+									);
+									const rejHistory = Array.isArray(pearl.context?.rejection_history)
+										? (pearl.context.rejection_history as string[])
+										: [];
+									const affectedFiles = Array.isArray(pearl.context?.affected_files)
+										? (pearl.context.affected_files as string[])
+										: [];
+									prompt = [
+										`# READ-ONLY ARCHITECT TRIAGE (ATTEMPT #${triageAttempt})`,
+										`Ticket \`${ticket.pearl_id}\` ("${pearl.title}") was routed to you after **${triageTrigger}**.`,
+										"",
+										"## Constraints (Read-Only)",
+										"- Do **NOT** edit source files or create Git commits. Your job is to inspect the worktree, diff, git log, and spec, diagnose the exact root cause, and call `resolve_triage`.",
+										"- Be concise and factual. Inspect only the files needed to pinpoint the issue.",
+										"",
+										"## Ticket Details",
+										`- **Title:** ${pearl.title}`,
+										affectedFiles.length > 0 ? `- **affected_files:** ${affectedFiles.join(", ")}` : "",
+										`- **Latest blocker / rejection:** ${triageReason || "(none recorded)"}`,
+										rejHistory.length > 0
+											? `- **Rejection history:**\n${rejHistory.map((r, i) => `  ${i + 1}. ${r}`).join("\n")}`
+											: "",
+										"",
+										"## Original Ticket Description",
+										pearl.description || "(no description)",
+										"",
+										"## Required Action — Call `resolve_triage`",
+										`Call the Citadel MCP tool \`resolve_triage\` with \`pearlId: "${ticket.pearl_id}"\`:`,
+										"1. **If this is a concrete, solvable technical deadlock** (e.g., cross-crate/module wiring bug, missing file in `affected_files`, wrong assumption in the worker's implementation):",
+										'   - Call `resolve_triage` with `decision: "reopen_with_guidance"`, a concise `diagnosis`, concrete file-and-line `guidance` telling the worker exactly how to fix it, and optional `addAffectedFiles` if the fix legitimately requires touching additional files.',
+										"2. **If this requires a human product/spec/risk decision** (e.g., spec contradiction, missing external resource/credential, ambiguous product requirement):",
+										'   - Call `resolve_triage` with `decision: "escalate_human"`, a plain-language `diagnosis` for an out-of-the-loop operator, a clear `humanQuestion`, and tailored `humanOptions` (with one `recommended: true`).',
+									]
+										.filter(Boolean)
+										.join("\n");
+								} else if (runtime.name === "acp") {
+									prompt += `\n\n## Citadel MCP Tools (ACP)\nCitadel's workflow tools are exposed via the \`citadel\` MCP server (e.g. \`submit_work\`, \`ask_decision\`, \`fail_work\`).\n- If a target file or test fixture listed in this ticket does not exist yet, **create it** — do NOT treat missing target files as a blocker.\n- If a build, typecheck, or test command fails, read the error, fix the code, and re-run until green. Do NOT call \`fail_work\` for fixable compile/test errors.\n- Do NOT call \`record_proof\` for command proofs — \`submit_work\` automatically runs and records required command proofs mechanically.\n- When your changes and tests are complete and committed, call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\` and a concise \`summary\`.`;
 								}
 
 								// Compile layered instructions (AGENTS.md, role, Brain, formula, tags) for external runtimes (ACP / Docker sandbox)
@@ -487,7 +540,8 @@ export class Conductor extends EventEmitter {
 										l === "step:verify_phase" ||
 										l === "step:analyze_prd",
 								);
-								const isReadOnlyRole = this.config.agents[role]?.readOnly === true || isPlanningStep;
+								const isReadOnlyRole =
+									this.config.agents[role]?.readOnly === true || isPlanningStep || isTriageTurn;
 								this.runEvidence.set(ticket.pearl_id, {
 									pearlId: ticket.pearl_id,
 									workspacePath,
@@ -501,7 +555,9 @@ export class Conductor extends EventEmitter {
 									this.primaryWorktreeLocks.add(worktreeMoleculeId);
 								}
 								this.decisionPausedRuns.delete(ticket.pearl_id);
-								const MAX_ACP_CONTINUATIONS = runtime.name === "acp" ? 2 : 0;
+								this.completedTriageRuns.delete(ticket.pearl_id);
+								const MAX_ACP_CONTINUATIONS =
+									runtime.name === "acp" ? (isTriageTurn ? 1 : 2) : 0;
 								let currentPrompt = prompt;
 								let currentResumeSessionId = savedSession?.session_id;
 								let execResult!: Awaited<ReturnType<typeof runtime.execute>>;
@@ -575,6 +631,25 @@ export class Conductor extends EventEmitter {
 									}
 
 									const pausedForDecision = this.decisionPausedRuns.delete(ticket.pearl_id);
+									const completedTriage = this.completedTriageRuns.delete(ticket.pearl_id);
+									if (completedTriage) {
+										finalPearl = await this.pearls.get(ticket.pearl_id);
+										this.updateTelemetry(ticket.pearl_id, {
+											state: "idle",
+											role,
+											runtime: runtime.name,
+										});
+										this.emitEvent("ticket:completed", {
+											ticketId: ticket.id,
+											pearlId: ticket.pearl_id,
+											role,
+										});
+										this.emitEvent("pearl:updated", {
+											pearlId: ticket.pearl_id,
+											pearl: finalPearl,
+										});
+										return execResult.output;
+									}
 									if (execResult.status === "failed" && !pausedForDecision) {
 										this.updateTelemetry(ticket.pearl_id, {
 											state: /rate.?limit|429|quota/i.test(execResult.error || "")
@@ -620,10 +695,12 @@ export class Conductor extends EventEmitter {
 
 									if (attempt < MAX_ACP_CONTINUATIONS) {
 										logger.info(
-											`[${role}] ACP worker exited without calling submit_work for ${ticket.pearl_id}; continuing (${attempt + 1}/${MAX_ACP_CONTINUATIONS}).`,
+											`[${role}] ACP ${isTriageTurn ? "triage" : "worker"} exited without calling ${isTriageTurn ? "resolve_triage" : "submit_work"} for ${ticket.pearl_id}; continuing (${attempt + 1}/${MAX_ACP_CONTINUATIONS}).`,
 											{ pearlId: ticket.pearl_id },
 										);
-										currentPrompt = `You ended your turn without calling \`submit_work\`, so ticket \`${ticket.pearl_id}\` is still \`in_progress\`. Do NOT stop with partial work or excuses. Continue implementing ALL remaining requirements, edge cases, and fixture tests in this worktree right now, run all required proof commands until green, commit your changes, and call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\`. Only call \`ask_decision\` if there is a genuine product/architecture ambiguity.`;
+										currentPrompt = isTriageTurn
+											? `You ended your read-only triage turn without calling \`resolve_triage\`. Call \`resolve_triage\` now with \`pearlId: "${ticket.pearl_id}"\`, \`decision\` ("reopen_with_guidance" or "escalate_human"), and a clear \`diagnosis\`.`
+											: `You ended your turn without calling \`submit_work\`, so ticket \`${ticket.pearl_id}\` is still \`in_progress\`. Do NOT stop with partial work or excuses. Continue implementing ALL remaining requirements, edge cases, and fixture tests in this worktree right now, run all required proof commands until green, commit your changes, and call \`submit_work\` with \`pearlId: "${ticket.pearl_id}"\`. Only call \`ask_decision\` if there is a genuine product/architecture ambiguity.`;
 									}
 								}
 
@@ -636,6 +713,13 @@ export class Conductor extends EventEmitter {
 								if (finalPearl.status === "in_progress") {
 									// Clear saved session so the next retry starts with a fresh context instead of replaying an incomplete/defeated thread.
 									this.queue.clearSession(ticket.pearl_id);
+									if (isTriageTurn) {
+										await this.fallbackEscalateFromTriage(
+											finalPearl,
+											"Architect Triage exited without calling resolve_triage.",
+										);
+										return execResult.output;
+									}
 									logger.warn(
 										`[${role}] Agent exited without submitting work for ${ticket.pearl_id} after continuations. Clearing session and retrying.`,
 										{ pearlId: ticket.pearl_id },
@@ -652,6 +736,15 @@ export class Conductor extends EventEmitter {
 									role,
 									error: error instanceof Error ? error.message : String(error),
 								});
+								const maybeTriagePearl = await this.pearls.get(ticket.pearl_id).catch(() => pearl);
+								if (maybeTriagePearl?.context?.triage_pending === true) {
+									this.queue.clearSession(ticket.pearl_id);
+									await this.fallbackEscalateFromTriage(
+										maybeTriagePearl,
+										`Architect Triage failed: ${error instanceof Error ? error.message : String(error)}`,
+									);
+									return "";
+								}
 								if (error instanceof AgentStepLimitReachedError) {
 									logger.error(`[${role}] Agent hit step limit for ${ticket.pearl_id}. Failing for retry.`, error);
 									// Rethrow to let Hook handle queue failure/retry
@@ -679,6 +772,7 @@ export class Conductor extends EventEmitter {
 							} finally {
 								this.activeRunControllers.delete(ticket.pearl_id);
 								this.decisionPausedRuns.delete(ticket.pearl_id);
+								this.completedTriageRuns.delete(ticket.pearl_id);
 								if (!usingParallelSlot) {
 									this.primaryWorktreeLocks.delete(worktreeMoleculeId);
 								}
@@ -798,11 +892,14 @@ export class Conductor extends EventEmitter {
 											l === "step:verify_phase" ||
 											l === "step:analyze_prd",
 									);
+									const isVerifyPhaseStep = (pearl.labels || []).includes("step:verify_phase");
 									const isReadOnlyWorker =
 										this.config.agents[workerRole]?.readOnly === true || isPlanningStep;
-									const readOnlyNote = isReadOnlyWorker
-										? `\nNOTE: This is a read-only planning/analysis step (role "${workerRole}"). Do NOT require source-code edits, implementation files, Cargo.toml/package.json, or Git commits. The human operator will review and launch this plan before workers run, so do NOT reject over minor file-count nitpicks, ticket-count preferences, or boundary-style opinions. Only reject if the plan is structurally broken (e.g., scaffold-only punt, omits major in-scope sections of the phase/spec, has invalid/cyclic dependencies, or gives vague 1-sentence ticket descriptions).`
-										: "";
+									const readOnlyNote = isVerifyPhaseStep
+										? `\nNOTE: This is a read-only **Phase Integration Audit** (\`step:verify_phase\`). Do NOT require source-code edits or Git commits. **CRITICAL:** If the audit submits \`verdict: "remediate"\` with real, confirmed findings and concrete remediation tickets, you MUST call \`approve_work\` (Citadel will hold the Phase Gate open and surface those remediation tickets to the human operator). Do **NOT** call \`reject_work\` just because the phase has defects or needs remediation — only call \`reject_work\` if the audit report itself is broken (e.g. fabricated findings, invalid schema, or missing remediation tickets).`
+										: isReadOnlyWorker
+											? `\nNOTE: This is a read-only planning/analysis step (role "${workerRole}"). Do NOT require source-code edits, implementation files, Cargo.toml/package.json, or Git commits. The human operator will review and launch this plan before workers run, so do NOT reject over minor file-count nitpicks, ticket-count preferences, or boundary-style opinions. Only reject if the plan is structurally broken (e.g., scaffold-only punt, omits major in-scope sections of the phase/spec, has invalid/cyclic dependencies, or gives vague 1-sentence ticket descriptions).`
+											: "";
 									const runDelta = isReadOnlyWorker ? undefined : this.lastRunDelta.get(ticket.pearl_id);
 									const deltaSection = runDelta
 										? `\n\n## Mechanical Run Delta (Git — Latest Attempt Only)\nNOTE: This delta shows ONLY the latest worker attempt. If this is a retry, earlier commits on the worktree branch may already implement other parts of the ticket — inspect the actual worktree files and \`git log\` before judging completeness.\n${runDelta}`
@@ -1346,6 +1443,71 @@ export class Conductor extends EventEmitter {
 		this.parallelSlotPearlIds.delete(pearlId);
 	}
 
+	private async fallbackEscalateFromTriage(pearl: Pearl, errorNote: string): Promise<void> {
+		const ctx = (pearl.context || {}) as Record<string, any>;
+		const attempt = Number(ctx.triage_count || 1);
+		const role = String(ctx.triage_role || "architect");
+		const trigger = ctx.triage_trigger === "max_rejections" ? "max_rejections" : "worker_failed";
+		const reason = String(ctx.triage_reason || ctx.last_failure_reason || errorNote);
+		const prevHistory: TriageHistoryEntry[] = Array.isArray(ctx.triage_history)
+			? [...(ctx.triage_history as TriageHistoryEntry[])]
+			: [];
+		prevHistory.push({
+			attempt,
+			trigger,
+			role,
+			decision: "fallback_escalate",
+			diagnosis: errorNote,
+			resolved_at: new Date().toISOString(),
+		});
+		const baseLabels = (pearl.labels || []).filter((l) => l !== "triage:active");
+		const pendingDecision = {
+			id: `dec-${Date.now().toString(36)}`,
+			source: "architect_triage_fallback",
+			question: `Ticket escalated to human review after Architect Triage could not complete (${errorNote}). Original blocker: ${reason}`,
+			triage_diagnosis: errorNote,
+			triage_attempt: attempt,
+			allow_free_text: true,
+			created_at: new Date().toISOString(),
+			options: [
+				{
+					id: "retry",
+					label: "Send back to worker with guidance",
+					rationale: "Reopen the ticket for another attempt (or add custom instructions below)",
+					recommended: true,
+				},
+				{
+					id: "approve",
+					label: "Accept current work and mark done",
+					rationale: "Accept committed work as sufficient and unblock downstream tickets",
+				},
+				{
+					id: "close_failed",
+					label: "Close ticket as failed",
+					rationale: "Mark ticket closed with the failed label",
+				},
+			],
+		};
+		const updated = await this.pearls.update(pearl.id, {
+			status: "needs_human",
+			labels: Array.from(new Set([...baseLabels, "triage:escalated", "hitl", "hitl:decision", "escalation"])),
+			// @ts-expect-error remove_labels is supported by PearlsClient.update
+			remove_labels: ["triage:active"],
+			context: {
+				...ctx,
+				triage_pending: false,
+				triage_history: prevHistory,
+				pending_decision: pendingDecision,
+			},
+		});
+		await this.pearls.addComment(
+			pearl.id,
+			`Architect Triage (${attempt}) fallback → escalated to human: ${errorNote}`,
+		);
+		this.emitEvent("decision:requested", { pearlId: pearl.id, decision: pendingDecision });
+		this.emitEvent("pearl:updated", { pearlId: pearl.id, pearl: updated });
+	}
+
 	private resolveWorktreeKey(pearl: Pearl): string | null {
 		if (typeof pearl.context?.worktree_molecule_id === "string" && pearl.context.worktree_molecule_id) {
 			return pearl.context.worktree_molecule_id;
@@ -1515,10 +1677,15 @@ export class Conductor extends EventEmitter {
 			}
 
 			let targetRole =
-				currentPearl.assignee ||
-				(currentPearl.context?.role as string) ||
-				(currentPearl.metadata?.role as string) ||
-				"worker";
+				currentPearl.context?.triage_pending === true
+					? (typeof currentPearl.context.triage_role === "string" &&
+						currentPearl.context.triage_role.trim()
+							? currentPearl.context.triage_role.trim()
+							: this.config.autonomy?.triageRole || "architect")
+					: currentPearl.assignee ||
+						(currentPearl.context?.role as string) ||
+						(currentPearl.metadata?.role as string) ||
+						"worker";
 			if (!this.config.agents[targetRole as keyof typeof this.config.agents]) {
 				logger.warn(
 					`[Router] Role '${targetRole}' not found in config. Falling back to 'worker' for ${pearl.id}`,
@@ -1556,6 +1723,30 @@ export class Conductor extends EventEmitter {
 			if (!active) {
 				const fresh = await this.pearls.get(pearl.id);
 				if (fresh.status !== "verify") continue;
+
+				if (fresh.blockers && fresh.blockers.length > 0) {
+					const openBlockers: string[] = [];
+					for (const blockerId of fresh.blockers) {
+						const blocker = await this.pearls.get(blockerId).catch(() => null);
+						if (blocker && blocker.status !== "done") {
+							openBlockers.push(blockerId);
+						}
+					}
+					if (openBlockers.length > 0) {
+						logger.warn(
+							`[Router] Pearl ${fresh.id} is in verify but has unclosed blocking dependencies (${openBlockers.join(", ")}); returning to open to prevent deadlock.`,
+							{ pearlId: fresh.id, openBlockers },
+						);
+						this.queue.clearSession(fresh.id);
+						const bounced = await this.pearls.update(fresh.id, { status: "open" });
+						await this.pearls.addComment(
+							fresh.id,
+							`Returned to open before verification: blocking dependency ${openBlockers.join(", ")} is not done.`,
+						);
+						this.emitEvent("pearl:updated", { pearlId: fresh.id, pearl: bounced });
+						continue;
+					}
+				}
 
 				if (this.queue.getActiveTicket(pearl.id)) {
 					logger.debug(`[Router] Pearl ${pearl.id} already has ticket (race avoided)`, {
@@ -1664,6 +1855,18 @@ export class Conductor extends EventEmitter {
 		setTimeout(() => {
 			if (!controller.signal.aborted) {
 				controller.abort("needs_human");
+			}
+		}, 150);
+	}
+
+	completeTriageTurn(pearlId: string): void {
+		const controller = this.activeRunControllers.get(pearlId);
+		if (!controller || controller.signal.aborted) return;
+		this.completedTriageRuns.add(pearlId);
+		// Allow the resolve_triage MCP HTTP response to flush before ending the read-only triage turn.
+		setTimeout(() => {
+			if (!controller.signal.aborted) {
+				controller.abort("triage_resolved");
 			}
 		}, 150);
 	}

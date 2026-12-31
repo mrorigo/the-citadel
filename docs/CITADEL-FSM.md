@@ -1,54 +1,60 @@
 # Citadel Finite State Machine (FSM)
 
-This document describes the lifecycle of a **Pearl** (task) within The Citadel, detailing the states, transitions, and the actors (Conductor, Router, Worker, Gatekeeper) responsible for moving pearls through the system.
+This document describes the lifecycle of a **Pearl** (task) in The Citadel. It covers the six domain states, valid transitions, mechanical gates, bounded Architect Triage, and failure recovery.
+
+---
 
 ## Pearl States
 
-A Pearl can exist in one of six domain statuses (mapped onto `prl`'s `open`, `in_progress`, and `closed` statuses using mutually exclusive labels):
+A Pearl exists in one of six domain statuses (mapped onto `prl`'s `open`, `in_progress`, and `closed` statuses using mutually exclusive labels):
 
 ```mermaid
 stateDiagram-v2
     [*] --> open: Created
-    open --> in_progress: Worker Picked Up
-    open --> done: Short-circuit / Skip (Recovery)
-    in_progress --> needs_human: ask_decision() / Protected Path
+    open --> in_progress: Worker or Triage Claimed
+    open --> done: Short-Circuit / Skip (Recovery)
+    in_progress --> needs_human: ask_decision() / Protected Path / fail_work() (triage exhausted)
+    in_progress --> open: fail_work() -> Triage / resolve_triage(reopen) / Crash Recovery
     needs_human --> open: Human Resolves Decision
-    in_progress --> verify: submit_work()
-    in_progress --> review: PR Opened
-    in_progress --> open: Agent Crash / Zombie Recovery
+    needs_human --> done: Human Approves or Closes Failed
+    in_progress --> verify: submit_work() (Mechanical Proofs Pass)
+    in_progress --> review: submit_work() with pr_url
     verify --> review: Gatekeeper Passes (Awaiting PR Merge)
-    verify --> done: approve_work() / fail_work()
-    verify --> open: reject_work()
+    verify --> done: approve_work() (Lands Slot / Auto-Land)
+    verify --> open: reject_work() / Unclosed Blocker Bounce
+    verify --> needs_human: reject_work() >= maxRejections (triage exhausted)
     review --> done: PR Merged / Auto-Merged / Approved
     review --> open: Follow-up Feedback / Send Back
     done --> open: Manual Reopen / Follow-up
     done --> [*]
 ```
 
-| Status            | Description                                                                                                                                           |
-| :---------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`open`**        | The task is defined and ready for execution (provided dependencies are met). <br/> *Note: Pearls with `molecule:cooking` are hidden from the Router.* |
-| **`in_progress`** | A **Worker Agent** (AI SDK, ACP, or Docker Sandbox) has claimed the task and is executing it.                                                         |
-| **`needs_human`** | Execution is paused waiting for a structured human decision (`ask_decision`) or protected-path escalation (`requireHumanApprovalOn`).                 |
-| **`verify`**      | The Worker has submitted work and is waiting for automated **Gatekeeper** (Evaluator) review.                                                         |
-| **`review`**      | Automated checks passed; waiting for human PR review or `GitHubWatcher` merge / auto-merge.                                                           |
-| **`done`**        | The task has been completed, verified, and (when applicable) merged.                                                                                  |
+| Status | Description |
+| :--- | :--- |
+| **`open`** | Task is defined and ready once all blocking dependencies are `done`. Pearls tagged `molecule:cooking` are hidden from the Router. |
+| **`in_progress`** | A **Worker** (AI SDK, ACP, Docker Sandbox, or Remote Runner) or a read-only **Architect Triage** agent has claimed the task. |
+| **`needs_human`** | Execution is paused for a structured human decision (`ask_decision`), a protected-path fence (`requireHumanApprovalOn`), a budget fence, or post-triage escalation. |
+| **`verify`** | The worker passed mechanical proofs and submitted work for automated **Gatekeeper** (Evaluator) review. |
+| **`review`** | Automated checks passed; waiting for human PR review or `GitHubWatcher` merge / auto-merge. |
+| **`done`** | Task is verified, integrated (when applicable), and closed. |
 
-## State Validation & Persistence Guard
+---
 
-Transitions between states are guarded by strict rules and a persistence layer that ensures data integrity:
+## State Validation & Mechanical Gates
 
-1.  **Strict Transitions**: Pearls can only move between states defined in the FSM (e.g., `verify -> open` is allowed).
-2.  **Short-Circuiting**: `open -> done` is allowed for conditional tasks (e.g. recovery) that the Router determined are no longer necessary.
-2.  **Completion Requirement**: To transition to `done`, a pearl **strictly requires** an `acceptance_test` property. This is enforced at the tool layer (e.g., `approve_work` schema).
-    *   *Exception*: If the pearl has the `failed` label (Terminal Failure), this requirement is bypassed.
-3.  **Persistence Guard (v0.1.23)**: The `WorkQueue` enforces idempotency for task completion. Once an agent tool (like `submit_work`) marks a ticket as `completed`, any subsequent automated Hook cleanup attempts are ignored. This prevents final "narration strings" from overwriting structured tool output.
+Citadel enforces five mechanical invariants across state transitions:
+
+1. **Strict Transitions:** Pearls move only along transitions defined by the FSM (for example, `in_progress -> done` is rejected; work must pass through `verify`).
+2. **Mechanical Proof Gate (`submit_work`):** Before moving `in_progress -> verify`, Citadel checks that declared non-glob `affected_files` exist and runs required `command` proofs. Passing results on a clean Git worktree are cached in `.citadel/proof-cache.sqlite` keyed by `(HEAD^{tree}, command)` for 60 minutes. Failing proofs block submission in-place so the worker fixes them before waking the Gatekeeper.
+3. **Completion Requirement:** Moving to `done` requires an `acceptance_test` value (enforced by `approve_work` and `prl`). Terminal human closures with the `failed` label bypass this requirement.
+4. **Dependency Invariant & Deadlock Guard:** `prl` refuses to close any pearl that still has an unclosed `blocks` dependency. Before dispatching a Gatekeeper, `Conductor.routeVerifyPearls()` checks `pearl.blockers`; if any blocker is not `done`, it automatically bounces the pearl `verify -> open` to prevent mutual worktree/dependency deadlocks.
+5. **Persistence Guard:** `WorkQueue` enforces idempotency for ticket completion. Once an MCP tool (`submit_work`, `resolve_triage`, `approve_work`) completes a transition, trailing narration strings or hook cleanup cannot overwrite structured output.
 
 ---
 
 ## Lifecycle: The Worker
 
-The **Worker** is responsible for transforming an `open` pearl into a `verify` pearl.
+The **Worker** transforms an `open` pearl into a `verify` (or `review`) pearl.
 
 ```mermaid
 sequenceDiagram
@@ -56,6 +62,7 @@ sequenceDiagram
     participant Q as WorkQueue
     participant W as Worker Hook
     participant A as Worker Agent
+    participant P as ProofCache
     participant B as Pearls DB
 
     Note over C: Cycle: Router
@@ -66,42 +73,58 @@ sequenceDiagram
     Note over C: Cycle: Scale Pools
     C->>Q: Claim Ticket
     Q-->>W: Ticket (Pearl A)
-    
+
     rect rgb(20, 20, 40)
-        Note right of W: Worker Hook Start
+        Note right of W: Worker Execution
         W->>B: Update status -> 'in_progress'
-        
         W->>A: run(Pearl A)
-        
-        alt Agent Success
-            A->>A: Tools (filesystem, etc.)
-            A->>B: Tool: submit_work() -> status='verify'
-            A-->>W: Success
-        else Agent Failure / Zombie
-            A-->>W: Exits without submit_work
+
+        alt Work Complete
+            A->>P: submit_work() -> run/cache command proofs
+            alt Proofs Pass
+                P->>B: Update status -> 'verify' (or 'review')
+            else Proofs Fail
+                P-->>A: Reject submission with error output
+            end
+        else Worker Blocker
+            A->>B: fail_work() -> Triage ('open' + triage:active) or 'needs_human'
+        else Agent Exit Without Tool Call
+            A-->>W: Exits still 'in_progress'
         end
-        
-        Note right of W: Post-Run Check (Zombie Prevention)
+
+        Note right of W: Post-Run Zombie Check
         W->>B: get(Pearl A)
-        B-->>W: Current Status
-        
-        alt Status is 'in_progress' (Zombie)
-            W->>B: Update status -> 'open' <br/> labels=['agent-incomplete']
+        alt Status is still 'in_progress'
+            W->>B: Update status -> 'open' (labels=['agent-incomplete'])
         end
     end
 ```
 
-### Critical Transitions
+### Critical Worker Transitions
 
-1.  **Pickup**: When the Conductor's Worker Hook claims a ticket, it immediately sets `status = 'in_progress'`.
-2.  **Success**: The `WorkerAgent` MUST call the `submit_work` tool. This tool updates `status = 'verify'`.
-3.  **Zombie Prevention**: If the `WorkerAgent` exits (crashes, timeouts, or LLM refuses to tool-call) *without* transitioning the pearl, the Worker Hook detects this state mismatch. It explicitly rolls the pearl back to `status = 'open'` (adding an `agent-incomplete` label) so it can be retried.
+1. **Pickup:** The Worker Hook claims the queued ticket and transitions the pearl to `in_progress`. For Goal runs with `worktree.parallelSlots > 1`, disjoint leaf tickets execute concurrently in warm worktree slots.
+2. **Submission:** Calling `submit_work` runs required command proofs (using `.citadel/proof-cache.sqlite`), records a single summary line in the Audit log, and transitions the pearl to `verify` (or `review` if `pr_url` is set).
+3. **Blocker (`fail_work`):** Calling `fail_work` never closes a pearl. If triage attempts remain (`triage_count < maxTriageAttempts`), Citadel routes the pearl to **Bounded Architect Triage** (`open` + `triage:active`). Otherwise, Citadel escalates to `needs_human` with a `worker_failed` Decision Card and aborts the active ACP turn.
+4. **Zombie Prevention:** If the worker exits without calling a transition tool (after bounded ACP continuations), Citadel clears the saved session and returns the pearl to `open` with `agent-incomplete`.
+
+---
+
+## Lifecycle: Bounded Architect Triage
+
+When a worker ticket hits `fail_work` or reaches `autonomy.maxRejections` (default `4`), Citadel checks the resolved triage policy (`step.triage` -> formula `[triage]` -> `autonomy.triageRole` / `autonomy.maxTriageAttempts`, default `architect` / `1`).
+
+1. **Eligibility & Hard Cap:** Planning, audit (`step:verify_phase`), gate, architect, and integrator tickets are never triaged. Once `triage_count >= maxTriageAttempts`, further blockers or max rejections escalate directly to `needs_human` (human retries do not reset `triage_count`).
+2. **Read-Only Triage Turn:** `Conductor` routes `triage_pending === true` pearls to the configured triage role in read-only mode. `submit_work` is blocked during and immediately after triage.
+3. **Resolution (`resolve_triage`):**
+   - `reopen_with_guidance`: Clears `triage_pending`, removes `triage:active`, adds `triage:guided`, appends diagnosis and guidance to `context.triage_history` (injected into the worker's next prompt), optionally appends `addAffectedFiles`, caps remaining Gatekeeper attempts to at most 2 (`max(0, maxRejections - 2)`), aborts the triage ACP turn cleanly, and reopens the pearl to `open`.
+   - `escalate_human`: Clears `triage_pending`, removes `triage:active`, adds `triage:escalated`, and transitions to `needs_human` with a plain-language Decision Card and **Architect diagnosis**.
+4. **Crash Fail-Safe:** If the triage agent crashes, times out, or exits without calling `resolve_triage`, Citadel immediately clears `triage_pending` and escalates to `needs_human` (`architect_triage_fallback`).
 
 ---
 
 ## Lifecycle: The Gatekeeper
 
-The **Gatekeeper** is responsible for verifying work, effectively functioning as a QA agent.
+The **Gatekeeper** (Evaluator) verifies submitted work in `verify` status.
 
 ```mermaid
 sequenceDiagram
@@ -111,105 +134,93 @@ sequenceDiagram
     participant E as Evaluator Agent
     participant B as Pearls DB
 
-    Note over C: Cycle: Router
+    Note over C: Cycle: routeVerifyPearls()
     C->>B: list('verify')
     B-->>C: [Pearl A]
-    C->>Q: Enqueue Ticket (Pearl A)
+    alt Unclosed Blocker Exists
+        C->>B: Bounce status -> 'open' (prevent deadlock)
+    else Blockers Done
+        C->>Q: Enqueue Ticket (Pearl A, targetVerifier)
+    end
 
     Note over C: Cycle: Scale Pools
     C->>Q: Claim Ticket
     Q-->>G: Ticket (Pearl A)
-    
+
     rect rgb(20, 40, 20)
-        Note right of G: Gatekeeper Hook Start
-        
-        G->>E: run(Pearl A)
-        
+        Note right of G: Gatekeeper Execution
+        G->>E: run(Pearl A + Mechanically Verified Proofs)
+
         alt Validation Pass
-            E->>B: Tool: approve_work() -> status='done'
-        else Validation Fail
-            E->>B: Tool: reject_work() -> status='open'
-        else Agent Failure
-            E-->>G: Exits without decision
+            E->>B: approve_work() -> land slot/autoLand -> status='done'
+        else Validation Fail (< maxRejections)
+            E->>B: reject_work() -> status='open'
+        else Validation Fail (>= maxRejections)
+            E->>B: reject_work() -> Triage ('open') or 'needs_human'
+        else Agent Exit Without Decision
+            E-->>G: Exits still 'verify'
         end
-        
+
         Note right of G: Post-Run Check
         G->>B: get(Pearl A)
-        
-        alt Status is 'verify' (Zombie)
-            G->>B: Update status -> 'verify' <br/> labels=['evaluator-incomplete']
-            Note right of G: Remain in 'verify' for re-evaluation
+        alt Status is still 'verify'
+            G->>B: Keep 'verify' (labels=['evaluator-incomplete'])
         end
     end
 ```
 
-### Critical Transitions
+### Critical Gatekeeper Transitions
 
-1.  **Pickup**: The Gatekeeper picks up pearls in `verify` status.
-2.  **Approval**: If the **EvaluatorAgent** calls `approve_work`, the pearl becomes `done`.
-3.  **Rejection**: If the **EvaluatorAgent** calls `reject_work`, the pearl becomes `open` (with a `rejected` label). This allows the Router to immediately re-queue the work for a new Worker attempt.
-4.  **Zombie Prevention**: If the agent exits without decision, the Hook detects that the status is still `verify`. It adds an `evaluator-incomplete` label but keeps the status as `verify` so it is immediately eligible for re-evaluation by another Gatekeeper.
+1. **Approval (`approve_work`):**
+   - For parallel worktree slot tickets, Citadel lands the slot onto the Goal branch via serialized rebase and fast-forward before marking the pearl `done`.
+   - For standalone Quick Tasks with `autoLand: true`, Citadel fast-forwards the worktree branch onto `main` automatically.
+   - For `step:verify_phase` audits returning `verdict: "remediate"`, Citadel tags the parent Phase Gate `phase:awaiting-remediation` **before** marking the audit pearl `done`, holding the gate open for remediation slices or human dismissal.
+2. **Rejection (`reject_work`):** Clears the worker's ACP session, increments `rejection_count`, and appends feedback to `rejection_history`. Below `maxRejections`, it returns the pearl to `open`. At `maxRejections`, it triggers Bounded Architect Triage (if attempts remain) or escalates to `needs_human`.
+3. **Zombie Prevention:** If the Gatekeeper exits without calling `approve_work` or `reject_work`, the pearl stays in `verify` with `evaluator-incomplete` for re-evaluation.
 
 ---
 
 ## Failure Modes & Recovery
 
-| Failure Scenario           | Detected By                                | Action Taken     | Resulting State                   |
-| :------------------------- | :----------------------------------------- | :--------------- | :-------------------------------- |
-| **Worker Crash**           | Conductor Worker Hook (try/catch)          | Mark as failed   | `open` + `failed`, `agent-error`  |
-| **Worker No-Op**           | Conductor Worker Hook (post-run logic)     | Rollback to open | `open` + `agent-incomplete`       |
-| **Gatekeeper Crash**       | Conductor Gatekeeper Hook (try/catch)      | Log error        | `verify` + `evaluator-error`      |
-| **Gatekeeper No-Op**       | Conductor Gatekeeper Hook (post-run logic) | Flag for retry   | `verify` + `evaluator-incomplete` |
-| **Stuck in `in_progress`** | Router (stuck pearl recovery)              | Reset to open    | `open` + `auto-recovered`         |
-| **Gatekeeper Rejection**   | EvaluatorAgent (`reject_work`)             | Reset to open    | `open` + `rejected`               |
-
-This robust state machine ensures that **no task is ever left behind** (Zombified), regardless of LLM stability or runtime errors.
-
-### 5. Self-Correction Loop (v0.1.36+)
-While the FSM defines outer transitions between agents, `CoreAgent` implements an **Inner Feedback Loop**. If an agent makes an invalid tool call (e.g., Gatekeeper forgets `acceptance_test`), the system catches the Zod error and returns it to the agent, prompting an immediate retry with the correct schema. This prevents unnecessary "reject" cycles or crashes.
+| Failure Scenario | Detected By | Action Taken | Resulting State |
+| :--- | :--- | :--- | :--- |
+| **Worker Crash** | Conductor Worker Hook (`catch`) | Clear active controller, mark error | `open` + `failed`, `agent-error` |
+| **Worker No-Op** | Conductor Worker Hook (post-run) | Clear session, rollback to open | `open` + `agent-incomplete` |
+| **Worker Blocker (`fail_work`)** | MCP `fail_work` | Route to triage (if budget remains) or escalate | `open` + `triage:active`, or `needs_human` |
+| **Triage Crash / No-Op** | Conductor Worker Hook (`fallbackEscalateFromTriage`) | Clear `triage_pending`, create Decision Card | `needs_human` + `triage:escalated` |
+| **Gatekeeper Crash** | Conductor Gatekeeper Hook (`catch`) | Log error, keep in verify | `verify` + `evaluator-error` |
+| **Gatekeeper No-Op** | Conductor Gatekeeper Hook (post-run) | Flag for re-evaluation | `verify` + `evaluator-incomplete` |
+| **Gatekeeper Rejection** | MCP `reject_work` | Return to open, triage at `maxRejections`, or escalate | `open`, `open` + `triage:active`, or `needs_human` |
+| **Verify With Open Blocker** | Conductor `routeVerifyPearls()` | Clear session, bounce before dispatch | `open` |
+| **Stale Heartbeat (`in_progress`)** | `StuckWorkSweeper` | Reset to `open` up to `maxStaleRecoveries` (default `1`), then escalate | `open` + `auto-recovered`, or `needs_human` |
 
 ---
 
-## Technical Observations & Edge Cases
-
-While the FSM provides strong resilience, the following edge cases and architectural choices should be noted:
+## Technical Observations & Sub-States
 
 ### 1. Implicit Sub-States (Labels)
-Citadel uses labels as semantic modifiers to the 4 primary states. This creates "sub-states" that the Conductor logic must check:
-- **`open` + `failed`**: A task that encountered a critical error and is pending manual intervention or a specific retry strategy.
-- **`open` + `agent-incomplete`**: A task that was attempted but where the agent exited prematurely.
-- **`open` + `recovery`**: A conditional task that the Router will either skip (via `open -> done`) or allow to run (if it stays `open`).
-- **`open` + `molecule:cooking`**: A temporary state during Molecule instantiation where the Router ignores the head.
-- **`open` + `rejected`**: A task that was rejected by the Gatekeeper and is pending rework by a Worker.
-- **`open` + `auto-recovered`**: A task that was stuck in `in_progress` with no active ticket and was automatically reset by the Router.
+Citadel uses labels as semantic modifiers on the six primary states:
+
+- **`open` + `molecule:cooking`**: Temporary state during Molecule instantiation; hidden from the Router until all dependencies are wired.
+- **`open` + `triage:active`**: Queued for read-only Architect Triage (`context.triage_pending === true`).
+- **`open` + `triage:guided`**: Reopened by Architect Triage with diagnosis and guidance saved in `context.triage_history`.
+- **`open` + `recovery`**: Conditional `on_failure` step; skipped (`open -> done`) if its upstream step succeeds without failure.
+- **`open` + `agent-incomplete` / `auto-recovered` / `failed`**: Retriable worker failure or stale-heartbeat recovery states.
+- **`needs_human` + `hitl:decision` / `escalation` / `triage:escalated`**: Paused with a structured `context.pending_decision` awaiting human input.
+- **`phase:awaiting-remediation`** (on Phase Gate epics): Prevents auto-closing a Phase Gate while remediation tickets from a `step:verify_phase` audit are pending.
 
 ### 2. Deterministic Routing
-The Conductor routes pearls based on their status without requiring LLM inference:
--   **`open` status** → `worker` queue (uses pearl's priority field)
--   **`verify` status** → `gatekeeper` queue (uses pearl's priority field)
+The Conductor routes pearls deterministically without LLM inference:
 
-This deterministic routing is **synchronous** and eliminates race conditions that previously existed with async LLM calls. The only remaining check is a final TOCTOU (Time-of-Check to Time-of-Use) verification before enqueuing to ensure no ticket was created between checks.
+- `open` (with `triage_pending === true`) -> configured triage role pool (default `architect`).
+- `open` (normal) -> `pearl.assignee` / `context.role` pool (default `worker`), respecting worktree locks and parallel slot eligibility.
+- `verify` (with all blockers `done`) -> `context.verifier` pool (default `gatekeeper`).
 
-### 3. Verification Retry Loops
-When a Gatekeeper fails (e.g., `evaluator-incomplete`), the pearl remains in `verify`.
-- **The Behavior**: It becomes immediately eligible for re-routing.
-- **The Risk**: If the verification failure is systematic (e.g., environmental issues or bad test definitions), this can lead to a **tight retry loop** where evaluate agents are repeatedly invoked against the same failing task.
-- **Future Improvement**: Implementing an exponential backoff or max-retry counter for the `verify` state.
+### 3. Molecule Atomicity
+Complex Molecules are created non-atomically across multiple `prl` writes. `WorkflowEngine` tags every newly created pearl with `molecule:cooking` until all `needs`, `on_failure`, and data-piping links are wired, then removes `molecule:cooking` so the graph becomes visible to the Router at once.
 
-### 4. Molecule Atomicity
-Instantiating complex Molecules is non-atomic at the database level (pearls are created before wiring is complete).
-- **The Solution**: The `WorkflowEngine` tags all member pearls with `molecule:cooking`.
-- **The Enforcement**: The Router ignores any pearl with the `cooking` label.
-- **The Release**: Only after all wiring and piping is finalized does the engine remove the `cooking` label, making the entire molecule "visible" to the Conductor at once.
+### 4. Recovery Pearl Shortcut
+If an `on_failure` recovery pearl's upstream blocker reaches `done` without the `failed` label, the Router short-circuits the recovery pearl directly (`open -> done`) with `acceptance_test: "Skipped: All dependencies succeeded without failure."`.
 
-### 5. Recovery Pearl Shortcut
-Recovery pearls follow a "Short-Circuit" path:
-- If `blocker.status === 'done'` and no `failed` label is present, the Router automatically transitions the recovery pearl to `done` without ever enqueuing it.
-- **Data Integrity**: This transition requires the Router to provide a mock `acceptance_test` (e.g. "Skipped: Dependency Succeeded") to satisfy the FSM's `done` state requirements.
-- This effectively bypasses the sequence diagrams for common success paths.
-
-### 5. Timeout & Stall Detection
-The `WorkQueue` tracks ticket heartbeats.
-- If a Worker or Gatekeeper process crashes without the Hook finishing (e.g. SIGKILL of the Conductor), the ticket remains `claimed`.
-- The `release_stalled` mechanism monitors heartbeats and eventually returns these tickets to `pending`.
-- The FSM handles "Agent Level" failures via the `try/catch` in the hooks, while the Queue handles "Process Level" failures via heartbeats.
+### 5. Heartbeat & Stall Detection
+`WorkQueue` tracks ticket heartbeats. `StuckWorkSweeper` detects tickets whose heartbeat exceeds `autonomy.staleHeartbeatSeconds` (default `120`s) and recovers them to `open` up to `autonomy.maxStaleRecoveries` (default `1`) before escalating to `needs_human`.

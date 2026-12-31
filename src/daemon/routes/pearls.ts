@@ -99,9 +99,20 @@ async function handlePearlReadWriteRoutes(
 	if (method === "GET" && diffMatch?.[1]) {
 		const id = decodeURIComponent(diffMatch[1]);
 		const pearl = await ctx.pearls.get(id);
-		const moleculeId = pearl.parent || pearl.id;
+		const slot = ctx.worktrees?.getTaskSlot(id);
+		const moleculeId =
+			(typeof pearl.context?.worktree_molecule_id === "string" &&
+				pearl.context.worktree_molecule_id) ||
+			pearl.parent ||
+			pearl.id;
 		const wt = ctx.worktrees?.get(moleculeId);
-		const cwd = wt && wt.status === "active" && existsSync(wt.path) ? wt.path : ctx.brainRootDir;
+		const cwd =
+			slot && existsSync(slot.path)
+				? slot.path
+				: wt && wt.status === "active" && existsSync(wt.path)
+					? wt.path
+					: ctx.brainRootDir;
+		const branch = slot?.taskBranch || wt?.branch || null;
 
 		let baseRef = "HEAD";
 		for (const candidate of ["origin/main", "main", "master"]) {
@@ -112,21 +123,34 @@ async function handlePearlReadWriteRoutes(
 			}
 		}
 
-		const rangeArgs = baseRef === "HEAD" ? ["diff", "HEAD"] : ["diff", `${baseRef}...HEAD`];
+		const pathExcludes = ["--", ".", ":!.pearls"];
+		const rangeArgs =
+			baseRef === "HEAD"
+				? ["diff", "HEAD", ...pathExcludes]
+				: ["diff", `${baseRef}...HEAD`, ...pathExcludes];
 		let diffRes = spawnSync("git", rangeArgs, {
 			cwd,
 			encoding: "utf-8",
 			maxBuffer: 5 * 1024 * 1024,
 		});
-		let filesRes = spawnSync("git", [...rangeArgs, "--name-only"], { cwd, encoding: "utf-8" });
+		let filesRes = spawnSync(
+			"git",
+			baseRef === "HEAD"
+				? ["diff", "HEAD", "--name-only", ...pathExcludes]
+				: ["diff", `${baseRef}...HEAD`, "--name-only", ...pathExcludes],
+			{ cwd, encoding: "utf-8" },
+		);
 
 		if (!diffRes.stdout?.trim()) {
-			diffRes = spawnSync("git", ["diff", "HEAD"], {
+			diffRes = spawnSync("git", ["diff", "HEAD", ...pathExcludes], {
 				cwd,
 				encoding: "utf-8",
 				maxBuffer: 5 * 1024 * 1024,
 			});
-			filesRes = spawnSync("git", ["diff", "HEAD", "--name-only"], { cwd, encoding: "utf-8" });
+			filesRes = spawnSync("git", ["diff", "HEAD", "--name-only", ...pathExcludes], {
+				cwd,
+				encoding: "utf-8",
+			});
 		}
 
 		const files = (filesRes.stdout || "")
@@ -137,7 +161,7 @@ async function handlePearlReadWriteRoutes(
 		return ctx.json({
 			pearlId: id,
 			cwd,
-			branch: wt?.branch || null,
+			branch,
 			baseRef,
 			files,
 			diff: diffRes.stdout || "",
