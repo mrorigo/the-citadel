@@ -1,5 +1,6 @@
+import type { Database } from "bun:sqlite";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { logger } from "../core/logger";
 import type { WorktreeRecord } from "./worktree-manager";
@@ -57,7 +58,155 @@ export class WorktreeSlotPool {
 		private readonly repoRoot: string,
 		private readonly worktreesRoot: string,
 		private readonly setupCommand?: string,
-	) {}
+		private readonly db?: Database,
+	) {
+		if (this.db) {
+			this.db.run(`
+				CREATE TABLE IF NOT EXISTS slot_leases (
+					pearl_id TEXT PRIMARY KEY,
+					slot_id TEXT NOT NULL UNIQUE,
+					slot_index INTEGER NOT NULL,
+					goal_molecule_id TEXT NOT NULL,
+					goal_branch TEXT NOT NULL,
+					goal_path TEXT NOT NULL,
+					task_branch TEXT NOT NULL,
+					path TEXT NOT NULL,
+					created_at INTEGER NOT NULL
+				)
+			`);
+		}
+	}
+
+	private persistLease(lease: SlotLease): void {
+		if (!this.db) return;
+		this.db
+			.query(
+				`INSERT OR REPLACE INTO slot_leases (
+					pearl_id, slot_id, slot_index, goal_molecule_id,
+					goal_branch, goal_path, task_branch, path, created_at
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			)
+			.run(
+				lease.pearlId,
+				lease.slotId,
+				lease.slotIndex,
+				lease.goalMoleculeId,
+				lease.goalBranch,
+				lease.goalPath,
+				lease.taskBranch,
+				lease.path,
+				Date.now(),
+			);
+	}
+
+	private deletePersistedLease(pearlId: string): void {
+		if (!this.db) return;
+		this.db.query("DELETE FROM slot_leases WHERE pearl_id = ?").run(pearlId);
+	}
+
+	/**
+	 * Rehydrate active slot leases after a daemon restart from `worktrees.sqlite`
+	 * AND by scanning `git worktree list --porcelain` + `.env.worktree` for any
+	 * checked-out `citadel/task-*` slot worktrees.
+	 */
+	public rehydrate(activeWorktrees: WorktreeRecord[]): number {
+		const goalById = new Map(
+			activeWorktrees.filter((w) => w.status === "active").map((w) => [w.molecule_id, w]),
+		);
+		let restored = 0;
+
+		// 1. Load persisted slot_leases rows and verify each against disk + Git HEAD
+		if (this.db) {
+			type Row = {
+				pearl_id: string;
+				slot_id: string;
+				slot_index: number;
+				goal_molecule_id: string;
+				goal_branch: string;
+				goal_path: string;
+				task_branch: string;
+				path: string;
+			};
+			const rows = this.db.query("SELECT * FROM slot_leases").all() as Row[];
+			for (const r of rows) {
+				const head = existsSync(r.path)
+					? runGit(r.path, ["rev-parse", "--abbrev-ref", "HEAD"])
+					: { ok: false, stdout: "", stderr: "" };
+				if (!head.ok || head.stdout !== r.task_branch || !goalById.has(r.goal_molecule_id)) {
+					this.deletePersistedLease(r.pearl_id);
+					continue;
+				}
+				const lease: SlotLease = {
+					slotId: r.slot_id,
+					slotIndex: r.slot_index,
+					goalMoleculeId: r.goal_molecule_id,
+					goalBranch: r.goal_branch,
+					goalPath: r.goal_path,
+					taskBranch: r.task_branch,
+					path: r.path,
+					pearlId: r.pearl_id,
+				};
+				this.leasesByPearl.set(lease.pearlId, lease);
+				this.leasesBySlotId.set(lease.slotId, lease);
+				restored++;
+			}
+		}
+
+		// 2. Scan `git worktree list --porcelain` for any `citadel/task-*` worktrees
+		//    whose `.env.worktree` identifies an active lease (recovers pre-upgrade slots).
+		const wtList = runGit(this.repoRoot, ["worktree", "list", "--porcelain"]);
+		if (wtList.ok && wtList.stdout) {
+			const blocks = wtList.stdout.split(/\n\n+/);
+			for (const block of blocks) {
+				let wtPath = "";
+				let branch = "";
+				for (const line of block.split("\n")) {
+					if (line.startsWith("worktree ")) wtPath = line.slice("worktree ".length).trim();
+					if (line.startsWith("branch refs/heads/")) {
+						branch = line.slice("branch refs/heads/".length).trim();
+					}
+				}
+				if (!wtPath || !branch.startsWith("citadel/task-")) continue;
+				const envFile = join(wtPath, ".env.worktree");
+				if (!existsSync(envFile)) continue;
+				const envVars: Record<string, string> = {};
+				for (const line of readFileSync(envFile, "utf-8").split(/\r?\n/)) {
+					const eq = line.indexOf("=");
+					if (eq > 0) {
+						envVars[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+					}
+				}
+				const pearlId = envVars.CITADEL_PEARL_ID;
+				const goalMoleculeId = envVars.CITADEL_MOLECULE_ID;
+				const slotIndex = Number(envVars.CITADEL_SLOT || 0);
+				const goalRecord = goalMoleculeId ? goalById.get(goalMoleculeId) : undefined;
+				if (!pearlId || !goalMoleculeId || !goalRecord || !slotIndex || this.leasesByPearl.has(pearlId)) {
+					continue;
+				}
+				const slotId = `${goalMoleculeId}::slot-${slotIndex}`;
+				if (this.leasesBySlotId.has(slotId)) continue;
+				const lease: SlotLease = {
+					slotId,
+					slotIndex,
+					goalMoleculeId,
+					goalBranch: goalRecord.branch,
+					goalPath: goalRecord.path,
+					taskBranch: branch,
+					path: wtPath,
+					pearlId,
+				};
+				this.leasesByPearl.set(pearlId, lease);
+				this.leasesBySlotId.set(slotId, lease);
+				this.persistLease(lease);
+				restored++;
+			}
+		}
+
+		if (restored > 0) {
+			logger.info(`[WorktreeSlotPool] Rehydrated ${restored} active parallel worktree slot lease(s).`);
+		}
+		return restored;
+	}
 
 	public getLease(pearlId: string): SlotLease | null {
 		return this.leasesByPearl.get(pearlId) || null;
@@ -171,6 +320,7 @@ export class WorktreeSlotPool {
 		};
 		this.leasesByPearl.set(pearlId, lease);
 		this.leasesBySlotId.set(slotId, lease);
+		this.persistLease(lease);
 
 		logger.info(
 			`[WorktreeSlotPool] Acquired warm slot #${chosenIndex} (${slotPath}) for ${pearlId} on ${taskBranch} from ${goalRecord.branch}`,
@@ -196,6 +346,7 @@ export class WorktreeSlotPool {
 
 		this.leasesByPearl.delete(pearlId);
 		this.leasesBySlotId.delete(lease.slotId);
+		this.deletePersistedLease(pearlId);
 		return true;
 	}
 

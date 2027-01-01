@@ -319,8 +319,13 @@ export class ACPRuntime implements WorkerRuntime {
 					if (textParts.length === 0 && !locPath && !isTerminalStatus) {
 						return;
 					}
+					const joinedText = textParts.join("\n");
+					const truncatedText =
+						joinedText.length > 4000
+							? `${joinedText.slice(0, 1500)}\n… (${joinedText.length - 4000} chars omitted) …\n${joinedText.slice(-2500)}`
+							: joinedText;
 					const summary =
-						textParts.join("\n").slice(0, 500) ||
+						truncatedText ||
 						(locPath ? `${status || "updated"}: ${locPath}` : status || "completed");
 					req.onUpdate?.({
 						kind: "tool_result",

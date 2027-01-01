@@ -99,7 +99,6 @@ const GATEKEEPER_TOOLS = new Set([
 	"get_ticket",
 	"list_tickets",
 	"approve_work",
-	"approve_ticket",
 	"reject_work",
 	"record_proof",
 	"search_activity",

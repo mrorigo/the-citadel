@@ -76,12 +76,14 @@ export class WorktreeManager {
 		this.db = new Database(dbPath);
 		this.basePort = options.basePort ?? 4200;
 		this.setupCommand = options.setupCommand;
+		this.init();
 		this.slotPool = new WorktreeSlotPool(
 			this.repoRoot,
 			this.worktreesRoot,
 			options.setupCommand,
+			this.db,
 		);
-		this.init();
+		this.slotPool.rehydrate(this.list("active"));
 	}
 
 	private init(): void {

@@ -220,6 +220,7 @@ export class Conductor extends EventEmitter {
 	private activeRunControllers = new Map<string, AbortController>();
 	private decisionPausedRuns = new Set<string>();
 	private completedTriageRuns = new Set<string>();
+	private thrashWarnedTickets = new Set<string>();
 	private activityStore?: ActivityStore;
 
 	constructor(
@@ -1972,7 +1973,10 @@ export class Conductor extends EventEmitter {
 			update.content ||
 			extractedFromRaw ||
 			(update.toolName ? `${update.kind}: ${update.toolName}` : "");
-		const content = rawContent.length > 1500 ? `${rawContent.slice(0, 1500)}…` : rawContent;
+		const content =
+			rawContent.length > 4000
+				? `${rawContent.slice(0, 1500)}\n… (${rawContent.length - 4000} chars omitted) …\n${rawContent.slice(-2500)}`
+				: rawContent;
 		if (this.activityStore && content) {
 			try {
 				this.activityStore.append({
@@ -2024,6 +2028,30 @@ export class Conductor extends EventEmitter {
 		) {
 			const ev = this.runEvidence.get(pearlId);
 			if (ev) ev.toolCallsCount += 1;
+		}
+
+		// Soft thrashing guard (O5): warn once per run if a worker crosses 110k tokens or 60 tool calls
+		if (role === "worker" && !this.thrashWarnedTickets.has(ticketId)) {
+			const ev = this.runEvidence.get(pearlId);
+			const usedTokens = enrichedUsage?.usedTokens ?? 0;
+			const toolCalls = ev?.toolCallsCount ?? 0;
+			if (usedTokens >= 110_000 || toolCalls >= 60) {
+				this.thrashWarnedTickets.add(ticketId);
+				const detail =
+					usedTokens >= 110_000
+						? `${Math.round(usedTokens / 1000)}k tokens`
+						: `${toolCalls} tool calls`;
+				logger.warn(
+					`[Conductor] High run churn on ${pearlId} (${detail} without submission).`,
+					{ pearlId, ticketId, usedTokens, toolCalls },
+				);
+				void this.pearls
+					.addComment(
+						pearlId,
+						`High run churn detected (${detail} without submission) — consider narrowing slice scope or using Handover fresh if stalled.`,
+					)
+					.catch(() => {});
+			}
 		}
 
 		const prev = this.telemetry.get(pearlId);

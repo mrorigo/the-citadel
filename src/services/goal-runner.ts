@@ -121,6 +121,17 @@ export function validateGoalDag(tickets: GoalTicketSpec[]): void {
 	}
 }
 
+function inferStackTags(stack?: string): string[] {
+	if (!stack || !stack.trim()) return [];
+	const lower = stack.toLowerCase();
+	const tags: string[] = [];
+	if (/\b(rust|cargo)\b/.test(lower)) tags.push("tag:rust");
+	if (/\b(typescript|bun|node\.?js|deno)\b/.test(lower)) tags.push("tag:typescript");
+	if (/\b(python|pytest|uv|fastapi|django)\b/.test(lower)) tags.push("tag:python");
+	if (/\b(react|vue|svelte|frontend|vite|next\.?js|tailwind)\b/.test(lower)) tags.push("tag:frontend");
+	return tags;
+}
+
 export class GoalRunner {
 	private pearls: PearlsClient;
 	private workflowEngine: WorkflowEngine;
@@ -592,8 +603,15 @@ export class GoalRunner {
 				taskContext.affected_files = spec.affectedFiles;
 			}
 
+			const stackTags = inferStackTags(stack);
 			const labels = Array.from(
-				new Set([`goal:${goalSlug}`, `phase:${phaseKey}`, "molecule:cooking", ...(spec.labels || [])]),
+				new Set([
+					`goal:${goalSlug}`,
+					`phase:${phaseKey}`,
+					"molecule:cooking",
+					...stackTags,
+					...(spec.labels || []),
+				]),
 			);
 			const task = await this.pearls.create(spec.title || spec.key, {
 				parent: gateId,
