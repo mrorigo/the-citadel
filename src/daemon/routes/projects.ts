@@ -23,6 +23,7 @@ const CITADEL_GITIGNORE_ENTRIES = [
 	".citadel/worktrees/",
 	".citadel/tool-results/",
 	".citadel/sessions/",
+	".pearls/*.lock",
 	".env.worktree",
 ];
 

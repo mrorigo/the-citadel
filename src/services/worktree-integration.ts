@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { logger } from "../core/logger";
 import type { WorktreeManager, WorktreeRecord } from "./worktree-manager";
@@ -73,6 +73,66 @@ export interface OpenPrResult {
 	conflicted?: boolean;
 	conflictedFiles?: string[];
 	error?: string;
+}
+
+const CITADEL_GITIGNORE_ENTRIES = [
+	".citadel/*.sqlite*",
+	".citadel/**/*.sqlite*",
+	".citadel/worktrees/",
+	".citadel/tool-results/",
+	".citadel/sessions/",
+	".pearls/*.lock",
+	".env.worktree",
+];
+
+function ensureCitadelGitignoreSync(repoRoot: string): void {
+	const gitignorePath = join(repoRoot, ".gitignore");
+	const existing = existsSync(gitignorePath) ? readFileSync(gitignorePath, "utf-8") : "";
+	const existingLines = new Set(existing.split(/\r?\n/).map((l) => l.trim()));
+	const missing = CITADEL_GITIGNORE_ENTRIES.filter((entry) => !existingLines.has(entry));
+	if (missing.length === 0) return;
+
+	const header = existing.includes("# The Citadel")
+		? ""
+		: `${existing.trim().length > 0 ? "\n\n" : ""}# The Citadel\n`;
+	const prefix = header || (existing.endsWith("\n") ? "" : "\n");
+	writeFileSync(gitignorePath, `${existing}${prefix}${missing.join("\n")}\n`, "utf-8");
+}
+
+function syncCitadelStateOnMain(repoRoot: string): void {
+	try {
+		if (!existsSync(join(repoRoot, ".citadel")) && !existsSync(join(repoRoot, ".pearls"))) {
+			return;
+		}
+		ensureCitadelGitignoreSync(repoRoot);
+		const candidates = [".gitignore", ".citadel/brain", ".pearls/issues.jsonl"].filter((p) =>
+			existsSync(join(repoRoot, p)),
+		);
+		if (candidates.length === 0) return;
+		runGit(["add", "--", ...candidates], repoRoot);
+		const diffCheck = runGit(["diff", "--cached", "--quiet"], repoRoot);
+		if (diffCheck.status === 0) return; // Nothing staged
+		const commitRes = runGit(
+			["commit", "-m", "chore(citadel): sync project brain and pearls ledger"],
+			repoRoot,
+		);
+		if (commitRes.status !== 0) {
+			runGit(
+				[
+					"-c",
+					"user.name=Citadel",
+					"-c",
+					"user.email=citadel@local",
+					"commit",
+					"-m",
+					"chore(citadel): sync project brain and pearls ledger",
+				],
+				repoRoot,
+			);
+		}
+	} catch (err) {
+		logger.warn(`[WorktreeIntegration] Failed to sync Citadel state on main: ${err}`);
+	}
 }
 
 function runGit(args: string[], cwd: string) {
@@ -351,6 +411,10 @@ export function landWorktreeLocal(
 				error: (commitRes.stderr || commitRes.stdout || "Squash commit failed").trim(),
 			};
 		}
+	}
+
+	if (currentRootBranch === baseBranch) {
+		syncCitadelStateOnMain(repoRoot);
 	}
 
 	const headSha = (runGit(["rev-parse", baseBranch], repoRoot).stdout || "").trim();

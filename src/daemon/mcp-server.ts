@@ -1325,7 +1325,16 @@ export class CitadelMcpHandler {
 							await conductor.tryAutoCloseContainer(parent).catch(() => {});
 						}
 					}
-					return { ...result, mode, status: "done" };
+					if (typeof conductor.completeTriageTurn === "function") {
+						conductor.completeTriageTurn(pearlId);
+					}
+					return {
+						...result,
+						mode,
+						status: "done",
+						message:
+							"Branch landed locally and ticket is now done. STOP and end your turn now — do NOT call submit_work.",
+					};
 				}
 
 				const prResult = worktrees.openPullRequest(moleculeId, {
